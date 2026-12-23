@@ -1,0 +1,20 @@
+# Build artifacts
+/target/
+/*.exe
+/*.pdb
+
+# Local runtime config containing camera IPs and encrypted credentials
+/cameras_config.json
+
+# Captured media and crash logs
+/snapshots/
+/recordings/
+/*.log
+
+# Environment and editor temp files
+/.env
+/.env.*
+*.swp
+*.bak
+.DS_Store
+Thumbs.db
