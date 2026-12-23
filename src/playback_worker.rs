@@ -1,6 +1,6 @@
 use crate::decoder::{DecodedFrame, H264MfDecoder};
 use crate::recorder::{save_snapshot, Mp4H264Recorder};
-use crate::rtsp::{RtspClient, RtspConfig};
+use crate::rtsp::{RtspClient, RtspConfig, VideoCodec};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -112,12 +112,13 @@ impl PlaybackWorkerHandle {
                     return;
                 }
             };
-            let mut decoder = match H264MfDecoder::new() {
+            let stream_codec = client.codec;
+            let mut decoder = match H264MfDecoder::new_for_codec(stream_codec) {
                 Ok(d) => d,
                 Err(e) => {
                     client.teardown();
                     if let Ok(mut s) = shared_t.lock() {
-                        s.status = PlaybackStatus::Error(format!("Lỗi giải mã H.264: {e}"));
+                        s.status = PlaybackStatus::Error(e);
                     }
                     notify(&on_update);
                     return;
@@ -203,28 +204,40 @@ impl PlaybackWorkerHandle {
                     }
                 }
 
-                // Handle MP4 clip export
+                // Handle MP4 clip export (H.264 muxer only)
                 let want_rec = rec_t.load(Ordering::Relaxed);
                 if want_rec && recorder.is_none() {
-                    let tag = format!("clip_{cam_name_t}");
-                    match Mp4H264Recorder::start(&tag, &recordings_dir, last_dims.0, last_dims.1) {
-                        Ok(r) => {
-                            if let Ok(mut s) = shared_t.lock() {
-                                s.is_recording = true;
-                                s.last_message = Some((
-                                    format!(
-                                        "Đang lưu đoạn: {}",
-                                        r.path.file_name().unwrap_or_default().to_string_lossy()
-                                    ),
-                                    Instant::now(),
-                                ));
-                            }
-                            recorder = Some(r);
+                    if stream_codec != VideoCodec::H264 {
+                        rec_t.store(false, Ordering::Relaxed);
+                        if let Ok(mut s) = shared_t.lock() {
+                            s.last_message = Some((
+                                "Chưa hỗ trợ lưu MP4 trực tiếp cho luồng H.265 (chụp ảnh PNG vẫn hoạt động)."
+                                    .to_string(),
+                                Instant::now(),
+                            ));
                         }
-                        Err(e) => {
-                            rec_t.store(false, Ordering::Relaxed);
-                            if let Ok(mut s) = shared_t.lock() {
-                                s.last_message = Some((format!("Lỗi lưu MP4: {e}"), Instant::now()));
+                    } else {
+                        let tag = format!("clip_{cam_name_t}");
+                        match Mp4H264Recorder::start(&tag, &recordings_dir, last_dims.0, last_dims.1) {
+                            Ok(r) => {
+                                if let Ok(mut s) = shared_t.lock() {
+                                    s.is_recording = true;
+                                    s.last_message = Some((
+                                        format!(
+                                            "Đang lưu đoạn: {}",
+                                            r.path.file_name().unwrap_or_default().to_string_lossy()
+                                        ),
+                                        Instant::now(),
+                                    ));
+                                }
+                                recorder = Some(r);
+                            }
+                            Err(e) => {
+                                rec_t.store(false, Ordering::Relaxed);
+                                if let Ok(mut s) = shared_t.lock() {
+                                    s.last_message =
+                                        Some((format!("Lỗi lưu MP4: {e}"), Instant::now()));
+                                }
                             }
                         }
                     }

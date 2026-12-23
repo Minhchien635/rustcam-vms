@@ -25,7 +25,7 @@ Phần mềm **Xem & Quản Lí Camera Đa Hãng** viết hoàn toàn bằng **R
 | **ONVIF Quốc tế (`Onvif` Profile S/G)** | Có | Có (tự gom Main/Sub) | Cơ bản | Chỉnh qua Web | Profile G (nếu hỗ trợ) | `12` / tối đa `16` |
 | **Camera IP RTSP lẻ (`+ Camera RTSP`)** | Có | Thêm thủ công | - | - | - | Theo cấu hình PC |
 
-> **Lưu ý:** Để tương thích Windows 7–11 không cần codec ngoài, luồng video camera nên đặt chuẩn nén **H.264**.
+> **Lưu ý:** Hỗ trợ **H.264** gốc trên mọi bản Windows 7 SP1–11 (kể cả ghi hình MP4). Với camera **H.265 / HEVC**, app hỗ trợ xem trực tiếp, xem lại & chụp ảnh PNG trên **Windows 10/11** khi máy đã cài **HEVC Video Extensions** từ Microsoft Store (chưa hỗ trợ ghi MP4 trực tiếp cho H.265; Windows 7 không có sẵn H.265).
 
 ---
 

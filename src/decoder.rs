@@ -1,19 +1,22 @@
+use crate::rtsp::VideoCodec;
 use std::ffi::c_void;
 use std::slice;
 use std::sync::OnceLock;
 use windows::core::{Interface, GUID, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFMediaType_Video, MFSTARTUP_LITE,
-    MFVideoArea, MFVideoFormat_H264, MFVideoFormat_NV12, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
-    MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION,
+    IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFMediaType_Video,
+    MFSTARTUP_LITE, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES,
+    MFVideoFormat_NV12, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
+    MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_VERSION, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
     MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
@@ -26,12 +29,21 @@ type FnMFCreateMediaType = unsafe extern "system" fn(pp_type: *mut *mut c_void) 
 type FnMFCreateMemoryBuffer =
     unsafe extern "system" fn(cb_max_length: u32, pp_buffer: *mut *mut c_void) -> HRESULT;
 type FnMFCreateSample = unsafe extern "system" fn(pp_sample: *mut *mut c_void) -> HRESULT;
+type FnMFTEnumEx = unsafe extern "system" fn(
+    guid_category: GUID,
+    flags: u32,
+    p_input_type: *const MFT_REGISTER_TYPE_INFO,
+    p_output_type: *const MFT_REGISTER_TYPE_INFO,
+    ppp_mft_activate: *mut *mut *mut c_void,
+    pnum_mft_activate: *mut u32,
+) -> HRESULT;
 
 struct MfPlatApi {
     mf_startup: FnMFStartup,
     mf_create_media_type: FnMFCreateMediaType,
     mf_create_memory_buffer: FnMFCreateMemoryBuffer,
     mf_create_sample: FnMFCreateSample,
+    mft_enum_ex: Option<FnMFTEnumEx>,
 }
 
 static MFPLAT_API: OnceLock<Result<MfPlatApi, String>> = OnceLock::new();
@@ -57,12 +69,14 @@ fn load_mfplat() -> Result<&'static MfPlatApi, String> {
         let p_media_type = get_fn(b"MFCreateMediaType\0")?;
         let p_mem_buf = get_fn(b"MFCreateMemoryBuffer\0")?;
         let p_sample = get_fn(b"MFCreateSample\0")?;
+        let p_enum_ex = GetProcAddress(hmod, PCSTR(b"MFTEnumEx\0".as_ptr()));
 
         Ok(MfPlatApi {
             mf_startup: std::mem::transmute(p_startup),
             mf_create_media_type: std::mem::transmute(p_media_type),
             mf_create_memory_buffer: std::mem::transmute(p_mem_buf),
             mf_create_sample: std::mem::transmute(p_sample),
+            mft_enum_ex: p_enum_ex.map(|p| std::mem::transmute(p)),
         })
     });
     res.as_ref().map_err(Clone::clone)
@@ -105,6 +119,8 @@ pub struct DecodedFrame {
 
 pub struct H264MfDecoder {
     api: &'static MfPlatApi,
+    codec: VideoCodec,
+    activate: Option<IMFActivate>,
     mft: IMFTransform,
     coded_width: u32,
     coded_height: u32,
@@ -115,16 +131,128 @@ pub struct H264MfDecoder {
     crop_y: u32,
     min_output_buf_size: u32,
     caller_provides_samples: bool,
+    output_configured: bool,
     sample_time_100ns: i64,
     reusable_out: Option<(IMFSample, IMFMediaBuffer, u32)>,
 }
 
+impl Drop for H264MfDecoder {
+    fn drop(&mut self) {
+        if let Some(ref act) = self.activate {
+            unsafe {
+                let _ = act.ShutdownObject();
+            }
+        }
+    }
+}
+
+unsafe fn activate_hevc_mft(
+    api: &MfPlatApi,
+    low_latency: bool,
+) -> Result<(IMFTransform, IMFActivate, GUID), String> {
+    let enum_ex = api.mft_enum_ex.ok_or_else(|| {
+        "Hệ điều hành không hỗ trợ tìm bộ giải mã H.265/HEVC (thiếu MFTEnumEx).".to_string()
+    })?;
+
+    let sync_local_flags =
+        (MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_LOCALMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+    let sync_flags = (MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0) as u32;
+
+    for subtype in [MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES] {
+        for flags in [sync_local_flags, sync_flags] {
+            let in_info = MFT_REGISTER_TYPE_INFO {
+                guidMajorType: MFMediaType_Video,
+                guidSubtype: subtype,
+            };
+            let mut pp_activate: *mut *mut c_void = std::ptr::null_mut();
+            let mut count: u32 = 0;
+            let hr = enum_ex(
+                MFT_CATEGORY_VIDEO_DECODER,
+                flags,
+                &in_info,
+                std::ptr::null(),
+                &mut pp_activate,
+                &mut count,
+            );
+            if hr.is_err() || pp_activate.is_null() || count == 0 {
+                if !pp_activate.is_null() {
+                    CoTaskMemFree(Some(pp_activate as *const c_void));
+                }
+                continue;
+            }
+
+            let mut activates = Vec::with_capacity(count as usize);
+            for i in 0..count as usize {
+                let raw = *pp_activate.add(i);
+                if !raw.is_null() {
+                    activates.push(IMFActivate::from_raw(raw));
+                }
+            }
+            CoTaskMemFree(Some(pp_activate as *const c_void));
+
+            for act in activates {
+                let Ok(mft) = act.ActivateObject::<IMFTransform>() else {
+                    let _ = act.ShutdownObject();
+                    continue;
+                };
+                if let Ok(attrs) = mft.GetAttributes() {
+                    let _ = attrs.SetUINT32(&MF_LOW_LATENCY, if low_latency { 1 } else { 0 });
+                }
+
+                // Prefer matching subtype first, then try alternate HEVC subtype.
+                // Microsoft's HEVCVideoExtension requires an initial MF_MT_FRAME_SIZE hint
+                // before advertising NV12 output types; it dynamically updates to the real
+                // stream size (e.g. 640x360, 1080p, 4K) on MF_E_TRANSFORM_STREAM_CHANGE.
+                let mut configured_sub = None;
+                for try_sub in [subtype, MFVideoFormat_HEVC_ES, MFVideoFormat_HEVC] {
+                    let Ok(in_type) = dyn_create_media_type(api) else {
+                        continue;
+                    };
+                    if in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).is_err()
+                        || in_type.SetGUID(&MF_MT_SUBTYPE, &try_sub).is_err()
+                    {
+                        continue;
+                    }
+                    if try_sub == MFVideoFormat_HEVC {
+                        let _ = in_type.SetUINT64(&MF_MT_FRAME_SIZE, (1920u64 << 32) | 1080u64);
+                    }
+                    if mft.SetInputType(0, &in_type, 0).is_ok() {
+                        configured_sub = Some(try_sub);
+                        break;
+                    }
+                }
+
+                if let Some(sub_ok) = configured_sub {
+                    return Ok((mft, act, sub_ok));
+                }
+                let _ = act.ShutdownObject();
+            }
+        }
+    }
+
+    Err(
+        "Máy chưa có bộ giải mã H.265/HEVC. Trên Windows 10/11 hãy cài 'HEVC Video Extensions' từ Microsoft Store, hoặc đổi codec camera sang H.264. (Windows 7 không tích hợp sẵn H.265.)"
+            .to_string(),
+    )
+}
+
 impl H264MfDecoder {
     pub fn new() -> Result<Self, String> {
-        Self::new_with_low_latency(true)
+        Self::new_for_codec(VideoCodec::H264)
+    }
+
+    pub fn new_for_codec(codec: VideoCodec) -> Result<Self, String> {
+        Self::new_for_codec_with_low_latency(codec, true)
     }
 
     pub fn new_with_low_latency(low_latency: bool) -> Result<Self, String> {
+        Self::new_for_codec_with_low_latency(VideoCodec::H264, low_latency)
+    }
+
+    pub fn new_for_codec_with_low_latency(
+        codec: VideoCodec,
+        low_latency: bool,
+    ) -> Result<Self, String> {
         let api = load_mfplat()?;
         unsafe {
             let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -137,32 +265,41 @@ impl H264MfDecoder {
                 return Err(format!("MFStartup thất bại: {hr_mf:?}"));
             }
 
-            let mft: IMFTransform =
-                CoCreateInstance(&CLSID_MS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER).map_err(
-                    |e| {
-                        format!(
-                            "Không khởi tạo được bộ giải mã H.264 Windows (msmpeg2vdec.dll): {e}"
-                        )
-                    },
-                )?;
+            let (mft, activate) = match codec {
+                VideoCodec::H264 => {
+                    let mft: IMFTransform =
+                        CoCreateInstance(&CLSID_MS_H264_DECODER_MFT, None, CLSCTX_INPROC_SERVER)
+                            .map_err(|e| {
+                                format!(
+                                    "Không khởi tạo được bộ giải mã H.264 Windows (msmpeg2vdec.dll): {e}"
+                                )
+                            })?;
 
-            if let Ok(attrs) = mft.GetAttributes() {
-                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, if low_latency { 1 } else { 0 });
-            }
+                    if let Ok(attrs) = mft.GetAttributes() {
+                        let _ = attrs.SetUINT32(&MF_LOW_LATENCY, if low_latency { 1 } else { 0 });
+                    }
 
-            // Configure H.264 input type
-            let in_type = dyn_create_media_type(api)?;
-            in_type
-                .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
-                .map_err(|e| format!("SetGUID major input thất bại: {e}"))?;
-            in_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                .map_err(|e| format!("SetGUID H264 input thất bại: {e}"))?;
-            mft.SetInputType(0, &in_type, 0)
-                .map_err(|e| format!("SetInputType H264 thất bại: {e}"))?;
+                    let in_type = dyn_create_media_type(api)?;
+                    in_type
+                        .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
+                        .map_err(|e| format!("SetGUID major input thất bại: {e}"))?;
+                    in_type
+                        .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+                        .map_err(|e| format!("SetGUID H264 input thất bại: {e}"))?;
+                    mft.SetInputType(0, &in_type, 0)
+                        .map_err(|e| format!("SetInputType H264 thất bại: {e}"))?;
+                    (mft, None)
+                }
+                VideoCodec::H265 => {
+                    let (mft, act, _sub) = activate_hevc_mft(api, low_latency)?;
+                    (mft, Some(act))
+                }
+            };
 
             let mut decoder = Self {
                 api,
+                codec,
+                activate,
                 mft,
                 coded_width: 0,
                 coded_height: 0,
@@ -173,11 +310,20 @@ impl H264MfDecoder {
                 crop_y: 0,
                 min_output_buf_size: 1920 * 1088 * 2,
                 caller_provides_samples: true,
+                output_configured: false,
                 sample_time_100ns: 0,
                 reusable_out: None,
             };
 
-            decoder.negotiate_output_type()?;
+            match decoder.negotiate_output_type() {
+                Ok(()) => decoder.output_configured = true,
+                Err(_e) if codec == VideoCodec::H265 => {
+                    // Microsoft's HEVCVideoExtension MFT defers output type negotiation until
+                    // VPS/SPS arrive via ProcessInput (triggering MF_E_TRANSFORM_STREAM_CHANGE).
+                    decoder.output_configured = false;
+                }
+                Err(e) => return Err(e),
+            }
 
             let _ = decoder
                 .mft
@@ -188,6 +334,10 @@ impl H264MfDecoder {
 
             Ok(decoder)
         }
+    }
+
+    pub fn codec(&self) -> VideoCodec {
+        self.codec
     }
 
     unsafe fn negotiate_output_type(&mut self) -> Result<(), String> {
@@ -221,6 +371,7 @@ impl H264MfDecoder {
         self.mft
             .SetOutputType(0, &out_type, 0)
             .map_err(|e| format!("SetOutputType NV12 thất bại: {e}"))?;
+        self.output_configured = true;
 
         if let Ok(current) = self.mft.GetOutputCurrentType(0) {
             self.update_format_from_media_type(&current);
@@ -425,6 +576,12 @@ impl H264MfDecoder {
                     } else if code == MF_E_TRANSFORM_STREAM_CHANGE {
                         self.negotiate_output_type()?;
                         continue;
+                    } else if !self.output_configured {
+                        // Try negotiating output type now that input headers were supplied
+                        if self.negotiate_output_type().is_ok() {
+                            continue;
+                        }
+                        break;
                     } else {
                         return Err(format!("ProcessOutput thất bại: {e} ({code:?})"));
                     }

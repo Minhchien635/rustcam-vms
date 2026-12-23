@@ -3267,6 +3267,7 @@ unsafe extern "system" fn grid_wnd_proc(
 
                         if let Some(ref worker) = slot.worker {
                             let mut status = StreamStatus::Stopped;
+                            let mut codec = camera_app::rtsp::VideoCodec::H264;
                             let mut fps = 0.0f32;
                             let mut kbps = 0u32;
                             let mut fw = 0u32;
@@ -3276,6 +3277,7 @@ unsafe extern "system" fn grid_wnd_proc(
 
                             if let Ok(shared) = worker.shared.lock() {
                                 status = shared.status.clone();
+                                codec = shared.codec;
                                 fps = shared.metrics.fps;
                                 kbps = shared.metrics.bitrate_kbps;
                                 fw = shared.metrics.width;
@@ -3351,7 +3353,16 @@ unsafe extern "system" fn grid_wnd_proc(
                                 bottom: cell_rect.top + hud_h,
                             };
                             FillRect(mem_dc, &hud_rect, hud_brush);
-                            let tag = if worker.is_main_stream { "HD" } else { "SD" };
+                            let base_tag = if worker.is_main_stream { "HD" } else { "SD" };
+                            let tag = if codec == camera_app::rtsp::VideoCodec::H265 {
+                                if dense {
+                                    format!("{base_tag}/265")
+                                } else {
+                                    format!("{base_tag} • H.265")
+                                }
+                            } else {
+                                base_tag.to_string()
+                            };
                             let hud_text = if fw > 0 {
                                 if dense {
                                     format!(

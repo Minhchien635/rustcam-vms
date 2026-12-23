@@ -29,6 +29,21 @@ fn acquire_host_handshake_gate(host: &str) -> Arc<Mutex<Instant>> {
         .clone()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoCodec {
+    H264,
+    H265,
+}
+
+impl VideoCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::H265 => "H.265",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RtspFrame {
     pub annex_b: Vec<u8>,
@@ -113,15 +128,18 @@ pub struct RtspClient {
     control_base: String,
     auth: AuthState,
     last_keepalive: Instant,
-    // H.264 SDP & in-band parameter sets
+    // H.264 / H.265 SDP & in-band parameter sets
+    pub codec: VideoCodec,
+    pub vps: Option<Vec<u8>>,
     pub sps: Option<Vec<u8>>,
     pub pps: Option<Vec<u8>>,
     video_pt: Option<u8>,
-    // RFC 6184 reassembly state
+    // RFC 6184 / RFC 7798 reassembly state
     current_au: Vec<u8>,
     current_au_ts: Option<u32>,
     current_au_raw_bytes: usize,
     current_au_has_idr: bool,
+    current_au_has_vps: bool,
     current_au_has_sps: bool,
     current_au_has_pps: bool,
     fu_buf: Vec<u8>,
@@ -230,6 +248,8 @@ impl RtspClient {
             control_base: parsed.clean_url.clone(),
             auth: initial_auth,
             last_keepalive: Instant::now(),
+            codec: VideoCodec::H264,
+            vps: None,
             sps: None,
             pps: None,
             video_pt: None,
@@ -237,6 +257,7 @@ impl RtspClient {
             current_au_ts: None,
             current_au_raw_bytes: 0,
             current_au_has_idr: false,
+            current_au_has_vps: false,
             current_au_has_sps: false,
             current_au_has_pps: false,
             fu_buf: Vec::with_capacity(64 * 1024),
@@ -297,7 +318,9 @@ impl RtspClient {
         client.control_base = content_base.clone();
 
         let sdp_text = String::from_utf8_lossy(&describe_resp.body);
-        let parsed_sdp = parse_h264_sdp(&sdp_text);
+        let parsed_sdp = parse_video_sdp(&sdp_text)?;
+        client.codec = parsed_sdp.codec;
+        client.vps = parsed_sdp.vps;
         client.sps = parsed_sdp.sps;
         client.pps = parsed_sdp.pps;
         client.video_pt = parsed_sdp.video_pt;
@@ -494,6 +517,7 @@ impl RtspClient {
                 self.current_au.clear();
                 self.current_au_raw_bytes = 0;
                 self.current_au_has_idr = false;
+                self.current_au_has_vps = false;
                 self.current_au_has_sps = false;
                 self.current_au_has_pps = false;
                 self.current_au_ts = None;
@@ -542,53 +566,115 @@ impl RtspClient {
         self.current_au_ts = Some(timestamp);
         self.current_au_raw_bytes += pkt.len();
 
-        let nal_type = payload[0] & 0x1F;
-        match nal_type {
-            1..=23 => {
-                self.fu_active = false;
-                self.append_nal(payload);
-            }
-            24 => {
-                // STAP-A aggregation packet
-                self.fu_active = false;
-                let mut pos = 1usize;
-                while pos + 2 <= payload.len() {
-                    let n_len = u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
-                    pos += 2;
-                    if n_len == 0 || pos + n_len > payload.len() {
-                        break;
-                    }
-                    self.append_nal(&payload[pos..pos + n_len]);
-                    pos += n_len;
-                }
-            }
-            28 => {
-                // FU-A fragmentation unit
-                if payload.len() >= 2 {
-                    let fu_indicator = payload[0];
-                    let fu_header = payload[1];
-                    let start_bit = (fu_header & 0x80) != 0;
-                    let end_bit = (fu_header & 0x40) != 0;
-                    let frag_nal_type = fu_header & 0x1F;
-                    if start_bit {
-                        self.fu_buf.clear();
-                        let reconstructed_hdr = (fu_indicator & 0xE0) | frag_nal_type;
-                        self.fu_buf.push(reconstructed_hdr);
-                        self.fu_buf.extend_from_slice(&payload[2..]);
-                        self.fu_active = true;
-                    } else if self.fu_active {
-                        self.fu_buf.extend_from_slice(&payload[2..]);
-                    }
-                    if end_bit && self.fu_active {
+        match self.codec {
+            VideoCodec::H264 => {
+                // RFC 6184 H.264 RTP depacketization
+                let nal_type = payload[0] & 0x1F;
+                match nal_type {
+                    1..=23 => {
                         self.fu_active = false;
-                        let nal = std::mem::take(&mut self.fu_buf);
-                        self.append_nal(&nal);
-                        self.fu_buf = nal;
-                        self.fu_buf.clear();
+                        self.append_nal(payload);
+                    }
+                    24 => {
+                        // STAP-A aggregation packet
+                        self.fu_active = false;
+                        let mut pos = 1usize;
+                        while pos + 2 <= payload.len() {
+                            let n_len =
+                                u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+                            pos += 2;
+                            if n_len == 0 || pos + n_len > payload.len() {
+                                break;
+                            }
+                            self.append_nal(&payload[pos..pos + n_len]);
+                            pos += n_len;
+                        }
+                    }
+                    28 => {
+                        // FU-A fragmentation unit
+                        if payload.len() >= 2 {
+                            let fu_indicator = payload[0];
+                            let fu_header = payload[1];
+                            let start_bit = (fu_header & 0x80) != 0;
+                            let end_bit = (fu_header & 0x40) != 0;
+                            let frag_nal_type = fu_header & 0x1F;
+                            if start_bit {
+                                self.fu_buf.clear();
+                                let reconstructed_hdr = (fu_indicator & 0xE0) | frag_nal_type;
+                                self.fu_buf.push(reconstructed_hdr);
+                                self.fu_buf.extend_from_slice(&payload[2..]);
+                                self.fu_active = true;
+                            } else if self.fu_active {
+                                self.fu_buf.extend_from_slice(&payload[2..]);
+                            }
+                            if end_bit && self.fu_active {
+                                self.fu_active = false;
+                                let nal = std::mem::take(&mut self.fu_buf);
+                                self.append_nal(&nal);
+                                self.fu_buf = nal;
+                                self.fu_buf.clear();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            VideoCodec::H265 => {
+                // RFC 7798 HEVC/H.265 RTP depacketization (2-byte NAL header)
+                if payload.len() >= 2 {
+                    let pkt_nal_type = (payload[0] >> 1) & 0x3F;
+                    match pkt_nal_type {
+                        0..=47 => {
+                            self.fu_active = false;
+                            self.append_nal(payload);
+                        }
+                        48 => {
+                            // AP aggregation packet
+                            self.fu_active = false;
+                            let mut pos = 2usize;
+                            while pos + 2 <= payload.len() {
+                                let n_len =
+                                    u16::from_be_bytes([payload[pos], payload[pos + 1]]) as usize;
+                                pos += 2;
+                                if n_len == 0 || pos + n_len > payload.len() {
+                                    break;
+                                }
+                                self.append_nal(&payload[pos..pos + n_len]);
+                                pos += n_len;
+                            }
+                        }
+                        49 => {
+                            // FU fragmentation unit (2-byte PayloadHdr + 1-byte FU header)
+                            if payload.len() >= 3 {
+                                let h0_in = payload[0];
+                                let h1_in = payload[1];
+                                let fu_header = payload[2];
+                                let start_bit = (fu_header & 0x80) != 0;
+                                let end_bit = (fu_header & 0x40) != 0;
+                                let fu_type = fu_header & 0x3F;
+                                if start_bit {
+                                    self.fu_buf.clear();
+                                    let h0 = (h0_in & 0x81) | (fu_type << 1);
+                                    self.fu_buf.push(h0);
+                                    self.fu_buf.push(h1_in);
+                                    self.fu_buf.extend_from_slice(&payload[3..]);
+                                    self.fu_active = true;
+                                } else if self.fu_active {
+                                    self.fu_buf.extend_from_slice(&payload[3..]);
+                                }
+                                if end_bit && self.fu_active {
+                                    self.fu_active = false;
+                                    let nal = std::mem::take(&mut self.fu_buf);
+                                    self.append_nal(&nal);
+                                    self.fu_buf = nal;
+                                    self.fu_buf.clear();
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            _ => {}
         }
 
         if marker && !self.current_au.is_empty() {
@@ -609,20 +695,49 @@ impl RtspClient {
         if nal.is_empty() {
             return;
         }
-        let ntype = nal[0] & 0x1F;
-        match ntype {
-            7 => {
-                self.sps = Some(nal.to_vec());
-                self.current_au_has_sps = true;
+        match self.codec {
+            VideoCodec::H264 => {
+                let ntype = nal[0] & 0x1F;
+                match ntype {
+                    7 => {
+                        self.sps = Some(nal.to_vec());
+                        self.current_au_has_sps = true;
+                    }
+                    8 => {
+                        self.pps = Some(nal.to_vec());
+                        self.current_au_has_pps = true;
+                    }
+                    5 => {
+                        self.current_au_has_idr = true;
+                    }
+                    _ => {}
+                }
             }
-            8 => {
-                self.pps = Some(nal.to_vec());
-                self.current_au_has_pps = true;
+            VideoCodec::H265 => {
+                if nal.len() < 2 {
+                    return;
+                }
+                let ntype = (nal[0] >> 1) & 0x3F;
+                match ntype {
+                    32 => {
+                        self.vps = Some(nal.to_vec());
+                        self.current_au_has_vps = true;
+                    }
+                    33 => {
+                        self.sps = Some(nal.to_vec());
+                        self.current_au_has_sps = true;
+                    }
+                    34 => {
+                        self.pps = Some(nal.to_vec());
+                        self.current_au_has_pps = true;
+                    }
+                    // IRAP pictures: BLA_W_LP (16) ..= CRA_NUT (21)
+                    16..=21 => {
+                        self.current_au_has_idr = true;
+                    }
+                    _ => {}
+                }
             }
-            5 => {
-                self.current_au_has_idr = true;
-            }
-            _ => {}
         }
         self.current_au.extend_from_slice(&[0, 0, 0, 1]);
         self.current_au.extend_from_slice(nal);
@@ -633,11 +748,19 @@ impl RtspClient {
             return None;
         }
 
+        let missing_vps = matches!(self.codec, VideoCodec::H265) && !self.current_au_has_vps;
         let need_param_sets = (self.current_au_has_idr || !self.sent_first_param_sets)
-            && (!self.current_au_has_sps || !self.current_au_has_pps);
+            && (missing_vps || !self.current_au_has_sps || !self.current_au_has_pps);
+        let have_param_sets = self.vps.is_some() || self.sps.is_some() || self.pps.is_some();
 
-        let raw_annex_b = if need_param_sets && (self.sps.is_some() || self.pps.is_some()) {
-            let mut out = Vec::with_capacity(self.current_au.len() + 128);
+        let raw_annex_b = if need_param_sets && have_param_sets {
+            let mut out = Vec::with_capacity(self.current_au.len() + 256);
+            if missing_vps {
+                if let Some(ref vps) = self.vps {
+                    out.extend_from_slice(&[0, 0, 0, 1]);
+                    out.extend_from_slice(vps);
+                }
+            }
             if !self.current_au_has_sps {
                 if let Some(ref sps) = self.sps {
                     out.extend_from_slice(&[0, 0, 0, 1]);
@@ -655,7 +778,10 @@ impl RtspClient {
             self.current_au.clear();
             out
         } else {
-            if self.current_au_has_sps && self.current_au_has_pps {
+            let has_all_ps = self.current_au_has_sps
+                && self.current_au_has_pps
+                && (self.codec == VideoCodec::H264 || self.current_au_has_vps);
+            if has_all_ps {
                 self.sent_first_param_sets = true;
             }
             let out = std::mem::take(&mut self.current_au);
@@ -663,22 +789,26 @@ impl RtspClient {
             out
         };
 
-        let (annex_b, had_garbage, first_vcl) = sanitize_h264_access_unit(&raw_annex_b);
-
-        // On TVT 1080p/720p firmware, odd non-reference P-frames (`nri == 0`, header `0x01`) suffer
-        // a heap-overread bug that can spill into stale ring-buffer slices (including a second
-        // `first_mb_in_slice == 0` frame with no `00 00 00` marker), causing CMSH264DecoderMFT to
-        // emit 2 frames and wipe its DPB to black until the next IDR.
-        let is_non_ref = first_vcl.map(|h| (h & 0x60) == 0).unwrap_or(false);
-        if had_garbage && is_non_ref {
-            self.drop_all_non_ref = true;
-        }
-        let drop_non_ref = is_non_ref && (had_garbage || self.drop_all_non_ref);
+        let (annex_b, had_garbage, drop_non_ref) = match self.codec {
+            VideoCodec::H264 => {
+                let (san, gar, first_vcl) = sanitize_h264_access_unit(&raw_annex_b);
+                // On TVT 1080p/720p firmware, odd non-reference P-frames (`nri == 0`, header `0x01`)
+                // suffer a heap-overread bug that can spill into stale ring-buffer slices.
+                let is_non_ref = first_vcl.map(|h| (h & 0x60) == 0).unwrap_or(false);
+                if gar && is_non_ref {
+                    self.drop_all_non_ref = true;
+                }
+                let drop_nr = is_non_ref && (gar || self.drop_all_non_ref);
+                (san, gar, drop_nr)
+            }
+            VideoCodec::H265 => (raw_annex_b, false, false),
+        };
 
         let raw_bytes = self.current_au_raw_bytes;
         let is_keyframe = self.current_au_has_idr;
         self.current_au_raw_bytes = 0;
         self.current_au_has_idr = false;
+        self.current_au_has_vps = false;
         self.current_au_has_sps = false;
         self.current_au_has_pps = false;
         self.current_au_ts = None;
@@ -687,7 +817,7 @@ impl RtspClient {
             let clean_complete_idr = is_keyframe
                 && !self.fu_active
                 && !had_garbage
-                && first_vcl_starts_at_mb0(&annex_b);
+                && first_vcl_starts_frame(&annex_b, self.codec);
             if !clean_complete_idr {
                 return None;
             }
@@ -851,15 +981,34 @@ fn insert_rtsp_header(headers: &mut HashMap<String, String>, k: &str, v: &str) {
 struct ParsedSdp {
     video_control: Option<String>,
     video_pt: Option<u8>,
+    codec: VideoCodec,
+    vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
 }
 
-/// Parses SDP tolerating TVT's non-standard `a=fmtp:60` mismatch against `m=video 0 RTP/AVP 96`.
-fn parse_h264_sdp(sdp: &str) -> ParsedSdp {
+fn extract_sdp_fmtp_b64(line: &str, key: &str) -> Option<Vec<u8>> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let val = rest.split(';').next().unwrap_or(rest).trim();
+    if val.is_empty() {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(val)
+        .ok()
+        .filter(|v| !v.is_empty())
+}
+
+/// Parses video SDP for H.264 and H.265/HEVC, tolerating TVT's non-standard `a=fmtp:60`
+/// mismatch against `m=video 0 RTP/AVP 96`.
+fn parse_video_sdp(sdp: &str) -> Result<ParsedSdp, String> {
     let mut in_video = false;
     let mut video_control = None;
     let mut video_pt = None;
+    let mut detected_codec: Option<VideoCodec> = None;
+    let mut unsupported_enc: Option<String> = None;
+    let mut vps = None;
     let mut sps = None;
     let mut pps = None;
 
@@ -887,6 +1036,24 @@ fn parse_h264_sdp(sdp: &str) -> ParsedSdp {
             if !c.is_empty() && c != "*" {
                 video_control = Some(c.to_string());
             }
+        } else if let Some(rtpmap) = line.strip_prefix("a=rtpmap:") {
+            if let Some((pt_s, enc_part)) = rtpmap.trim().split_once(' ') {
+                let pt_ok = match video_pt {
+                    Some(vpt) => pt_s.trim().parse::<u8>().ok() == Some(vpt),
+                    None => true,
+                };
+                if pt_ok {
+                    let enc = enc_part.split('/').next().unwrap_or("").trim();
+                    let upper = enc.to_ascii_uppercase();
+                    if upper == "H264" {
+                        detected_codec = Some(VideoCodec::H264);
+                    } else if upper == "H265" || upper == "HEVC" {
+                        detected_codec = Some(VideoCodec::H265);
+                    } else if !enc.is_empty() {
+                        unsupported_enc = Some(enc.to_string());
+                    }
+                }
+            }
         } else if line.starts_with("a=fmtp:") {
             // Deliberately ignore payload type number (TVT sends a=fmtp:60 for PT 96)
             if let Some(idx) = line.find("sprop-parameter-sets=") {
@@ -908,15 +1075,38 @@ fn parse_h264_sdp(sdp: &str) -> ParsedSdp {
                     }
                 }
             }
+            if let Some(v) = extract_sdp_fmtp_b64(line, "sprop-vps=") {
+                vps = Some(v);
+            }
+            if let Some(s) = extract_sdp_fmtp_b64(line, "sprop-sps=") {
+                sps = Some(s);
+            }
+            if let Some(p) = extract_sdp_fmtp_b64(line, "sprop-pps=") {
+                pps = Some(p);
+            }
         }
     }
 
-    ParsedSdp {
+    let codec = match detected_codec {
+        Some(c) => c,
+        None => {
+            if let Some(enc) = unsupported_enc {
+                return Err(format!(
+                    "Codec video '{enc}' chưa được hỗ trợ (hỗ trợ H.264 và H.265/HEVC)."
+                ));
+            }
+            VideoCodec::H264
+        }
+    };
+
+    Ok(ParsedSdp {
         video_control,
         video_pt,
+        codec,
+        vps,
         sps,
         pps,
-    }
+    })
 }
 
 fn resolve_track_url(content_base: &str, control: Option<&str>) -> String {
@@ -1040,11 +1230,24 @@ fn split_annex_b_nals(data: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-fn first_vcl_starts_at_mb0(annex_b: &[u8]) -> bool {
+fn first_vcl_starts_frame(annex_b: &[u8], codec: VideoCodec) -> bool {
     for nal in split_annex_b_nals(annex_b) {
-        let ntype = nal[0] & 0x1F;
-        if ntype == 1 || ntype == 5 {
-            return nal.len() >= 2 && (nal[1] & 0x80) != 0;
+        match codec {
+            VideoCodec::H264 => {
+                let ntype = nal[0] & 0x1F;
+                if ntype == 1 || ntype == 5 {
+                    return nal.len() >= 2 && (nal[1] & 0x80) != 0;
+                }
+            }
+            VideoCodec::H265 => {
+                if nal.len() >= 3 {
+                    let ntype = (nal[0] >> 1) & 0x3F;
+                    if ntype <= 31 {
+                        // HEVC slice header first bit is `first_slice_segment_in_pic_flag`
+                        return (nal[2] & 0x80) != 0;
+                    }
+                }
+            }
         }
     }
     false
@@ -1152,7 +1355,8 @@ mod tests {
     #[test]
     fn test_parse_tvt_mismatched_fmtp_sdp() {
         let sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=control:trackID=0\r\na=rtpmap:96 H264/90000\r\na=fmtp:60 profile-level-id=676400; sprop-parameter-sets=Z2QAKq2EAQwgCGEAQwgCGEAQwgCEO3A8ARPyoA==,aO48sA==; packetization-mode=1\r\n";
-        let parsed = parse_h264_sdp(sdp);
+        let parsed = parse_video_sdp(sdp).expect("parse H264 SDP");
+        assert_eq!(parsed.codec, VideoCodec::H264);
         assert_eq!(parsed.video_control.as_deref(), Some("trackID=0"));
         assert!(parsed.sps.is_some());
         assert!(parsed.pps.is_some());
@@ -1184,11 +1388,29 @@ mod tests {
     #[test]
     fn test_parse_hikvision_playback_sdp_pt() {
         let sdp = "v=0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 profile-level-id=4D0014;packetization-mode=0\r\na=control:trackID=video\r\nm=audio 0 RTP/AVP 0\r\na=control:trackID=audio\r\n";
-        let parsed = parse_h264_sdp(sdp);
+        let parsed = parse_video_sdp(sdp).expect("parse playback SDP");
+        assert_eq!(parsed.codec, VideoCodec::H264);
         assert_eq!(parsed.video_pt, Some(96));
         assert_eq!(parsed.video_control.as_deref(), Some("trackID=video"));
         assert!(parsed.sps.is_none());
         assert!(parsed.pps.is_none());
+    }
+
+    #[test]
+    fn test_parse_h265_sdp_and_unsupported_codec() {
+        let sdp_hevc = "v=0\r\nm=video 0 RTP/AVP 96\r\na=control:rtsp://192.168.1.50:554/Streaming/Channels/101/trackID=1\r\na=rtpmap:96 H265/90000\r\na=fmtp:96 sprop-vps=QAEMAf//AWAAAAMAsAAAAwAAAwB7rAk=; sprop-sps=QgEBAWAAAAMAsAAAAwAAAwB7oAPAgBDlja5JMvTcBAQEAg==; sprop-pps=RAHA8vA8kAA=\r\n";
+        let parsed = parse_video_sdp(sdp_hevc).expect("parse H265 SDP");
+        assert_eq!(parsed.codec, VideoCodec::H265);
+        assert_eq!(parsed.video_pt, Some(96));
+        assert!(parsed.vps.is_some());
+        assert!(parsed.sps.is_some());
+        assert!(parsed.pps.is_some());
+        assert_eq!((parsed.vps.unwrap()[0] >> 1) & 0x3F, 32);
+        assert_eq!((parsed.sps.unwrap()[0] >> 1) & 0x3F, 33);
+        assert_eq!((parsed.pps.unwrap()[0] >> 1) & 0x3F, 34);
+
+        let sdp_bad = "v=0\r\nm=video 0 RTP/AVP 26\r\na=rtpmap:26 JPEG/90000\r\n";
+        assert!(parse_video_sdp(sdp_bad).is_err());
     }
 
     fn make_test_slice(hdr: u8, first_byte_after_hdr: u8, total_len: usize) -> Vec<u8> {
@@ -1267,6 +1489,8 @@ mod tests {
             control_base: String::new(),
             auth: AuthState::None,
             last_keepalive: Instant::now(),
+            codec: VideoCodec::H264,
+            vps: None,
             sps: None,
             pps: None,
             video_pt: Some(96),
@@ -1274,6 +1498,7 @@ mod tests {
             current_au_ts: None,
             current_au_raw_bytes: 0,
             current_au_has_idr: false,
+            current_au_has_vps: false,
             current_au_has_sps: false,
             current_au_has_pps: false,
             fu_buf: Vec::with_capacity(4096),
@@ -1345,6 +1570,50 @@ mod tests {
         assert!(f2.is_some());
         assert!(!f2.unwrap().is_keyframe);
         assert_eq!(client.rtp_seq_gaps, 0);
+        assert!(!client.awaiting_idr_after_loss);
+    }
+
+    #[test]
+    fn test_hevc_rfc7798_ap_fu_and_resync_gate() {
+        let mut client = make_loopback_rtsp_client();
+        client.codec = VideoCodec::H265;
+        client.vps = Some(vec![0x40, 0x01, 0x0C, 0x01]);
+        client.sps = Some(vec![0x42, 0x01, 0x01, 0x01]);
+        client.pps = Some(vec![0x44, 0x01, 0xC0, 0xF2]);
+
+        // FU packet for IDR_W_RADL (type 19 -> PayloadHdr = [49<<1=0x62, 0x01])
+        let fu_s = make_rtp_packet(1, 1000, false, &[0x62, 0x01, 0x80 | 19, 0x80, 0x11]);
+        let fu_e = make_rtp_packet(2, 1000, true, &[0x62, 0x01, 0x40 | 19, 0x22, 0x33]);
+        assert!(client.process_rtp_packet(&fu_s).is_none());
+        let idr = client.process_rtp_packet(&fu_e).expect("expected HEVC IDR");
+        assert!(idr.is_keyframe);
+        let nals = split_annex_b_nals(&idr.annex_b);
+        assert_eq!(nals.len(), 4, "expected VPS, SPS, PPS, IDR");
+        assert_eq!((nals[0][0] >> 1) & 0x3F, 32);
+        assert_eq!((nals[1][0] >> 1) & 0x3F, 33);
+        assert_eq!((nals[2][0] >> 1) & 0x3F, 34);
+        assert_eq!((nals[3][0] >> 1) & 0x3F, 19);
+        assert_eq!(nals[3][1], 0x01);
+        assert_eq!(&nals[3][2..], &[0x80, 0x11, 0x22, 0x33]);
+
+        // AP packet (type 48 -> PayloadHdr = [0x60, 0x01]) carrying a non-IDR TRAIL_R (type 1)
+        let ap_pkt = make_rtp_packet(
+            3,
+            4600,
+            true,
+            &[0x60, 0x01, 0x00, 0x04, 0x02, 0x01, 0x80, 0xAA],
+        );
+        let p = client.process_rtp_packet(&ap_pkt).expect("expected HEVC P");
+        assert!(!p.is_keyframe);
+
+        // Seq gap (missing seq 4) must drop orphaned P and incomplete IDR (first_slice_segment_in_pic_flag=0)
+        let orphan = make_rtp_packet(5, 8200, true, &[0x02, 0x01, 0x80, 0xBB]);
+        assert!(client.process_rtp_packet(&orphan).is_none());
+        let partial_idr = make_rtp_packet(6, 11800, true, &[0x26, 0x01, 0x00, 0xCC]); // type 19, b2 MSB=0
+        assert!(client.process_rtp_packet(&partial_idr).is_none());
+        let clean_idr = make_rtp_packet(7, 15400, true, &[0x28, 0x01, 0x80, 0xDD]); // type 20 (IDR_N_LP), b2 MSB=1
+        let recovered = client.process_rtp_packet(&clean_idr).expect("expected HEVC recovery IDR");
+        assert!(recovered.is_keyframe);
         assert!(!client.awaiting_idr_after_loss);
     }
 }

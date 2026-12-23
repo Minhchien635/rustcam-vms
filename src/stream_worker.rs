@@ -1,6 +1,6 @@
 use crate::decoder::{DecodedFrame, H264MfDecoder};
 use crate::recorder::{save_snapshot, Mp4H264Recorder};
-use crate::rtsp::{RtspClient, RtspConfig};
+use crate::rtsp::{RtspClient, RtspConfig, VideoCodec};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,6 +26,7 @@ pub struct SlotMetrics {
 
 pub struct SlotSharedState {
     pub status: StreamStatus,
+    pub codec: VideoCodec,
     pub latest_frame: Option<Arc<DecodedFrame>>,
     pub frame_seq: u64,
     pub metrics: SlotMetrics,
@@ -38,6 +39,7 @@ impl Default for SlotSharedState {
     fn default() -> Self {
         Self {
             status: StreamStatus::Connecting,
+            codec: VideoCodec::H264,
             latest_frame: None,
             frame_seq: 0,
             metrics: SlotMetrics {
@@ -119,17 +121,7 @@ impl StreamWorkerHandle {
             let _active_guard = ActiveStreamGuard::acquire();
             let rtsp_cfg = RtspConfig::live(rtsp_url, username, password);
 
-            let mut decoder = match H264MfDecoder::new() {
-                Ok(d) => d,
-                Err(e) => {
-                    if let Ok(mut s) = shared_t.lock() {
-                        s.status = StreamStatus::Error(format!("Lỗi giải mã H.264: {e}"));
-                    }
-                    notify(&on_update);
-                    return;
-                }
-            };
-
+            let mut decoder: Option<H264MfDecoder> = None;
             let mut recorder: Option<Mp4H264Recorder> = None;
             let mut consecutive_failures: u32 = 0;
 
@@ -146,6 +138,7 @@ impl StreamWorkerHandle {
                 let mut client = match RtspClient::connect(&rtsp_cfg) {
                     Ok(c) => c,
                     Err(e) => {
+                        let fatal_codec = e.contains("chưa được hỗ trợ");
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         let base_secs = match consecutive_failures {
                             1 => 3u64,
@@ -157,10 +150,39 @@ impl StreamWorkerHandle {
                             s.status = StreamStatus::Error(e);
                         }
                         notify(&on_update);
+                        if fatal_codec {
+                            break;
+                        }
                         sleep_interruptible(&stop_t, Duration::from_millis(base_secs * 1000 + jitter_ms));
                         continue;
                     }
                 };
+
+                let stream_codec = client.codec;
+                if stream_codec != VideoCodec::H264 && recorder.is_some() {
+                    sync_recorder_stop(&mut recorder, &record_t, &shared_t, &on_update);
+                }
+                if let Ok(mut s) = shared_t.lock() {
+                    s.codec = stream_codec;
+                }
+                let need_new_dec = decoder
+                    .as_ref()
+                    .map(|d| d.codec() != stream_codec)
+                    .unwrap_or(true);
+                if need_new_dec {
+                    match H264MfDecoder::new_for_codec(stream_codec) {
+                        Ok(d) => decoder = Some(d),
+                        Err(e) => {
+                            client.teardown();
+                            if let Ok(mut s) = shared_t.lock() {
+                                s.status = StreamStatus::Error(e);
+                            }
+                            notify(&on_update);
+                            break;
+                        }
+                    }
+                }
+                let decoder = decoder.as_mut().unwrap();
 
                 let mut window_start = Instant::now();
                 let mut last_ui_push = Instant::now() - Duration::from_secs(1);
@@ -201,38 +223,54 @@ impl StreamWorkerHandle {
 
                     bytes_in_window += frame.raw_bytes;
 
-                    // Handle MP4 recording start/write/stop at full frame rate
+                    // Handle MP4 recording start/write/stop at full frame rate (H.264 muxer only)
                     let want_rec = record_t.load(Ordering::Relaxed);
                     if want_rec && recorder.is_none() {
-                        match Mp4H264Recorder::start(
-                            &cam_name_t,
-                            &recordings_dir,
-                            last_dims.0,
-                            last_dims.1,
-                        ) {
-                            Ok(r) => {
-                                if let Ok(mut s) = shared_t.lock() {
-                                    s.is_recording = true;
-                                    s.recording_path = Some(r.path.clone());
-                                    s.last_message = Some((
-                                        format!(
-                                            "Đang ghi: {}",
-                                            r.path.file_name().unwrap_or_default().to_string_lossy()
-                                        ),
-                                        Instant::now(),
-                                    ));
-                                }
-                                notify(&on_update);
-                                recorder = Some(r);
+                        if stream_codec != VideoCodec::H264 {
+                            record_t.store(false, Ordering::Relaxed);
+                            if let Ok(mut s) = shared_t.lock() {
+                                s.is_recording = false;
+                                s.last_message = Some((
+                                    "Chưa hỗ trợ ghi MP4 trực tiếp cho luồng H.265 (chụp ảnh PNG vẫn hoạt động)."
+                                        .to_string(),
+                                    Instant::now(),
+                                ));
                             }
-                            Err(e) => {
-                                record_t.store(false, Ordering::Relaxed);
-                                if let Ok(mut s) = shared_t.lock() {
-                                    s.is_recording = false;
-                                    s.last_message =
-                                        Some((format!("Lỗi ghi hình: {e}"), Instant::now()));
+                            notify(&on_update);
+                        } else {
+                            match Mp4H264Recorder::start(
+                                &cam_name_t,
+                                &recordings_dir,
+                                last_dims.0,
+                                last_dims.1,
+                            ) {
+                                Ok(r) => {
+                                    if let Ok(mut s) = shared_t.lock() {
+                                        s.is_recording = true;
+                                        s.recording_path = Some(r.path.clone());
+                                        s.last_message = Some((
+                                            format!(
+                                                "Đang ghi: {}",
+                                                r.path
+                                                    .file_name()
+                                                    .unwrap_or_default()
+                                                    .to_string_lossy()
+                                            ),
+                                            Instant::now(),
+                                        ));
+                                    }
+                                    notify(&on_update);
+                                    recorder = Some(r);
                                 }
-                                notify(&on_update);
+                                Err(e) => {
+                                    record_t.store(false, Ordering::Relaxed);
+                                    if let Ok(mut s) = shared_t.lock() {
+                                        s.is_recording = false;
+                                        s.last_message =
+                                            Some((format!("Lỗi ghi hình: {e}"), Instant::now()));
+                                    }
+                                    notify(&on_update);
+                                }
                             }
                         }
                     } else if !want_rec && recorder.is_some() {
