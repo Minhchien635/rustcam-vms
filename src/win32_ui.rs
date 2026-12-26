@@ -42,7 +42,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
 use windows::Win32::UI::Controls::{
-    InitCommonControlsEx, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX,
+    InitCommonControlsEx, ICC_BAR_CLASSES, ICC_LISTVIEW_CLASSES, ICC_STANDARD_CLASSES,
+    INITCOMMONCONTROLSEX,
     LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW, LVIF_TEXT, LVITEMW,
     LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW,
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVNI_SELECTED, LVS_EX_FULLROWSELECT,
@@ -63,7 +64,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWL_STYLE, GWL_USERDATA, HWND_TOP,
     IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
     MB_ICONWARNING, MB_YESNO, MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
-    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND,
+    SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SET_WINDOW_POS_FLAGS,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
     WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NOTIFY, WM_PAINT, WM_SIZE, WM_TIMER,
     WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
@@ -84,6 +86,7 @@ const TIMER_POLL_STATUS: usize = 1;
 const TIMER_REPAINT_THROTTLE: usize = 2;
 const TIMER_IDLE_CHECK: usize = 3;
 const SIZE_MINIMIZED_WPARAM: usize = 1;
+const STATUS_BAR_TIMEOUT_SECS: u64 = 20;
 
 // Command / Control IDs
 const ID_TAB_LIVE: usize = 1001;
@@ -195,6 +198,103 @@ fn set_hwnd_text(hwnd: HWND, text: &str) {
 fn set_hwnd_text_if_changed(hwnd: HWND, text: &str) {
     if get_hwnd_text(hwnd) != text {
         set_hwnd_text(hwnd, text);
+    }
+}
+
+fn resolve_storage_dir(dir_str: &str) -> PathBuf {
+    let p = Path::new(dir_str);
+    if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        let base = std::env::current_dir()
+            .ok()
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|e| e.parent().map(|d| d.to_path_buf()))
+            })
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join(p)
+    }
+}
+
+/// ComCtl32 v5-safe `TTTOOLINFOW` (V2 layout, without `lpReserved`), so tooltips work
+/// reliably on Windows 7 SP1 – Windows 11 without a Common-Controls v6 manifest.
+#[repr(C)]
+struct ToolInfoW {
+    cb_size: u32,
+    u_flags: u32,
+    hwnd: HWND,
+    u_id: usize,
+    rect: RECT,
+    hinst: HINSTANCE,
+    lpsz_text: PWSTR,
+    lparam: LPARAM,
+}
+
+unsafe fn create_tooltip_window(owner: HWND, hinst: HINSTANCE) -> HWND {
+    let cls = wide("tooltips_class32");
+    let tip = CreateWindowExW(
+        WINDOW_EX_STYLE(0x0000_0008), // WS_EX_TOPMOST
+        PCWSTR(cls.as_ptr()),
+        PCWSTR::null(),
+        WINDOW_STYLE(0x8000_0000 | 0x0000_0001 | 0x0000_0002), // WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        owner,
+        None,
+        hinst,
+        None,
+    );
+    if tip.0 != 0 {
+        let _ = SetWindowPos(
+            tip,
+            HWND(-1), // HWND_TOPMOST
+            0,
+            0,
+            0,
+            0,
+            SET_WINDOW_POS_FLAGS(0x0002 | 0x0001 | 0x0010), // SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        );
+        SendMessageW(tip, 0x0418 /* TTM_SETMAXTIPWIDTH */, WPARAM(0), LPARAM(520));
+        SendMessageW(tip, 0x0403 /* TTM_SETDELAYTIME */, WPARAM(2 /* TTDT_AUTOPOP */), LPARAM(15000));
+        SendMessageW(tip, 0x0403 /* TTM_SETDELAYTIME */, WPARAM(3 /* TTDT_INITIAL */), LPARAM(250));
+    }
+    tip
+}
+
+unsafe fn add_button_tooltip(hwnd_tip: HWND, owner: HWND, btn: HWND, text: &str) {
+    if hwnd_tip.0 == 0 || btn.0 == 0 {
+        return;
+    }
+    let mut text_w = wide(text);
+    let mut ti = ToolInfoW {
+        cb_size: std::mem::size_of::<ToolInfoW>() as u32,
+        u_flags: 0x0001 | 0x0010, // TTF_IDISHWND | TTF_SUBCLASS
+        hwnd: owner,
+        u_id: btn.0 as usize,
+        rect: RECT::default(),
+        hinst: HINSTANCE(0),
+        lpsz_text: PWSTR(text_w.as_mut_ptr()),
+        lparam: LPARAM(0),
+    };
+    let res = SendMessageW(
+        hwnd_tip,
+        0x0432, // TTM_ADDTOOLW
+        WPARAM(0),
+        LPARAM(&mut ti as *mut ToolInfoW as isize),
+    );
+    if res.0 == 0 {
+        // Fallback to V1 struct size (without lparam) for older ComCtl32 builds.
+        ti.cb_size = (std::mem::size_of::<ToolInfoW>() - std::mem::size_of::<LPARAM>()) as u32;
+        SendMessageW(
+            hwnd_tip,
+            0x0432, // TTM_ADDTOOLW
+            WPARAM(0),
+            LPARAM(&mut ti as *mut ToolInfoW as isize),
+        );
     }
 }
 
@@ -568,6 +668,7 @@ struct AppState {
     saved_window_style: i32,
     saved_window_rect: RECT,
     repaint_pending: bool,
+    status_msg: RefCell<Option<(String, Instant)>>,
     bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
 }
@@ -778,7 +879,7 @@ pub fn run() -> Result<(), String> {
 
         let icc = INITCOMMONCONTROLSEX {
             dwSize: std::mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES | ICC_BAR_CLASSES,
         };
         let _ = InitCommonControlsEx(&icc);
 
@@ -1048,6 +1149,7 @@ pub fn run() -> Result<(), String> {
                 saved_window_style: 0,
                 saved_window_rect: RECT::default(),
                 repaint_pending: false,
+                status_msg: RefCell::new(None),
                 bg_tx,
                 bg_rx,
             });
@@ -1075,6 +1177,45 @@ pub fn run() -> Result<(), String> {
             app.refresh_auto_grid_measurement(!has_saved_session);
             app.sync_layout_buttons_ui();
             app.layout_controls();
+            let snap_dir = resolve_storage_dir(&app.config.snapshots_dir);
+            let rec_dir = resolve_storage_dir(&app.config.recordings_dir);
+            let hwnd_tip = create_tooltip_window(hwnd_main, hinst);
+            add_button_tooltip(
+                hwnd_tip,
+                hwnd_main,
+                app.controls.btn_snap,
+                &format!(
+                    "Chụp ảnh khung hình hiện tại (PNG)\r\nVị trí lưu: {}",
+                    snap_dir.display()
+                ),
+            );
+            add_button_tooltip(
+                hwnd_tip,
+                hwnd_main,
+                app.controls.btn_rec,
+                &format!(
+                    "Ghi hình video trực tiếp (MP4)\r\nVị trí lưu: {}",
+                    rec_dir.display()
+                ),
+            );
+            add_button_tooltip(
+                hwnd_tip,
+                hwnd_main,
+                app.controls.btn_pb_snap,
+                &format!(
+                    "Chụp ảnh từ video xem lại (PNG)\r\nVị trí lưu: {}",
+                    snap_dir.display()
+                ),
+            );
+            add_button_tooltip(
+                hwnd_tip,
+                hwnd_main,
+                app.controls.btn_pb_rec,
+                &format!(
+                    "Lưu đoạn video xem lại (MP4)\r\nVị trí lưu: {}",
+                    rec_dir.display()
+                ),
+            );
             app.refresh_device_filter_combo();
             app.switch_tab(ActiveTab::LiveView);
             app.refresh_devices_table();
@@ -1908,7 +2049,39 @@ impl AppState {
     }
 
     fn set_status(&self, msg: &str) {
-        set_hwnd_text(self.controls.lbl_status_bar, msg);
+        if msg.trim().is_empty() {
+            *self.status_msg.borrow_mut() = None;
+            set_hwnd_text_if_changed(self.controls.lbl_status_bar, "");
+        } else {
+            *self.status_msg.borrow_mut() = Some((msg.to_string(), Instant::now()));
+            set_hwnd_text_if_changed(
+                self.controls.lbl_status_bar,
+                &format!("{msg} ({STATUS_BAR_TIMEOUT_SECS}s)"),
+            );
+        }
+    }
+
+    fn tick_status_bar_countdown(&self) {
+        let mut guard = self.status_msg.borrow_mut();
+        let clear = if let Some((ref msg, started)) = *guard {
+            let elapsed = started.elapsed().as_secs();
+            if elapsed >= STATUS_BAR_TIMEOUT_SECS {
+                set_hwnd_text_if_changed(self.controls.lbl_status_bar, "");
+                true
+            } else {
+                let remain = STATUS_BAR_TIMEOUT_SECS - elapsed;
+                set_hwnd_text_if_changed(
+                    self.controls.lbl_status_bar,
+                    &format!("{msg} ({remain}s)"),
+                );
+                false
+            }
+        } else {
+            false
+        };
+        if clear {
+            *guard = None;
+        }
     }
 
     fn make_notify_cb(&self) -> FrameNotifyFn {
@@ -4105,6 +4278,7 @@ unsafe extern "system" fn main_wnd_proc(
                 });
             } else if tid == TIMER_REPAINT_THROTTLE {
                 with_app(|app| {
+                    app.tick_status_bar_countdown();
                     let mut fs_hint_expired = false;
                     if app.is_fullscreen {
                         if let Some(entered) = app.fullscreen_entered_at {
