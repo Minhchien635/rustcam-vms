@@ -192,6 +192,12 @@ fn set_hwnd_text(hwnd: HWND, text: &str) {
     }
 }
 
+fn set_hwnd_text_if_changed(hwnd: HWND, text: &str) {
+    if get_hwnd_text(hwnd) != text {
+        set_hwnd_text(hwnd, text);
+    }
+}
+
 fn set_ctrl_font(hwnd: HWND, font: HFONT) {
     unsafe {
         SendMessageW(hwnd, 0x0030 /* WM_SETFONT */, WPARAM(font.0 as usize), LPARAM(1));
@@ -3268,7 +3274,7 @@ impl AppState {
             .and_then(|s| s.worker.as_ref())
             .map(|w| w.is_recording())
             .unwrap_or(false);
-        set_hwnd_text(
+        set_hwnd_text_if_changed(
             self.controls.btn_rec,
             if is_rec { "Dừng ghi MP4" } else { "Ghi hình MP4" },
         );
@@ -6846,7 +6852,7 @@ impl AppState {
             .as_ref()
             .map(|w| w.is_recording())
             .unwrap_or(false);
-        set_hwnd_text(
+        set_hwnd_text_if_changed(
             self.controls.btn_pb_rec,
             if is_rec { "Dừng lưu MP4" } else { "Lưu đoạn MP4" },
         );
@@ -6855,7 +6861,7 @@ impl AppState {
             .as_ref()
             .map(|w| w.is_paused())
             .unwrap_or(false);
-        set_hwnd_text(
+        set_hwnd_text_if_changed(
             self.controls.btn_pb_play_pause,
             if is_paused { "Tiếp tục" } else { "Phát / Tạm dừng" },
         );
