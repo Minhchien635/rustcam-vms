@@ -1,7 +1,7 @@
 use crate::rtsp::VideoCodec;
 use std::ffi::c_void;
 use std::slice;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use windows::core::{Interface, GUID, HRESULT, PCSTR, PCWSTR};
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
 use windows::Win32::Media::MediaFoundation::{
@@ -109,12 +109,85 @@ unsafe fn dyn_create_sample(api: &MfPlatApi) -> Result<IMFSample, String> {
     Ok(IMFSample::from_raw(raw))
 }
 
+#[repr(C)]
+struct RawIUnknownVtbl {
+    query_interface: usize,
+    add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+    release: unsafe extern "system" fn(*mut c_void) -> u32,
+}
+
+unsafe fn com_ref_count<I: Interface>(iface: &I) -> u32 {
+    let raw = iface.as_raw();
+    if raw.is_null() {
+        return 0;
+    }
+    let vtbl = *(raw as *const *const RawIUnknownVtbl);
+    let _ = ((*vtbl).add_ref)(raw);
+    ((*vtbl).release)(raw)
+}
+
+type BgraPool = Arc<Mutex<Vec<Vec<u8>>>>;
+
+fn acquire_pooled_bgra(pool: Option<&BgraPool>, needed: usize) -> Vec<u8> {
+    if let Some(p) = pool {
+        if let Ok(mut list) = p.try_lock() {
+            if let Some(idx) = list.iter().position(|b| b.capacity() >= needed) {
+                let mut buf = list.swap_remove(idx);
+                buf.resize(needed, 0);
+                return buf;
+            }
+            if let Some(mut buf) = list.pop() {
+                buf.resize(needed, 0);
+                return buf;
+            }
+        }
+    }
+    vec![0u8; needed]
+}
+
 /// Top-down 32-bit BGRA frame (`[B, G, R, 255]`), matching Win32 GDI `BI_RGB` DIB byte order directly.
+/// Automatically recycles its pixel buffer back into the decoder's pool when dropped.
 #[derive(Debug, Clone)]
 pub struct DecodedFrame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    pool: Option<BgraPool>,
+}
+
+impl DecodedFrame {
+    pub fn new(width: u32, height: u32, bgra: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            bgra,
+            pool: None,
+        }
+    }
+
+    fn with_pool(width: u32, height: u32, bgra: Vec<u8>, pool: Option<BgraPool>) -> Self {
+        Self {
+            width,
+            height,
+            bgra,
+            pool,
+        }
+    }
+}
+
+impl Drop for DecodedFrame {
+    fn drop(&mut self) {
+        if let Some(ref pool) = self.pool {
+            if self.bgra.capacity() >= 32 * 1024 {
+                let buf = std::mem::take(&mut self.bgra);
+                if let Ok(mut list) = pool.try_lock() {
+                    if list.len() < 4 {
+                        list.push(buf);
+                    }
+                }
+            }
+        }
+    }
 }
 
 pub struct H264MfDecoder {
@@ -133,7 +206,9 @@ pub struct H264MfDecoder {
     caller_provides_samples: bool,
     output_configured: bool,
     sample_time_100ns: i64,
+    in_pool: Vec<(IMFSample, IMFMediaBuffer, u32)>,
     reusable_out: Option<(IMFSample, IMFMediaBuffer, u32)>,
+    bgra_pool: BgraPool,
 }
 
 impl Drop for H264MfDecoder {
@@ -312,7 +387,9 @@ impl H264MfDecoder {
                 caller_provides_samples: true,
                 output_configured: false,
                 sample_time_100ns: 0,
+                in_pool: Vec::with_capacity(6),
                 reusable_out: None,
+                bgra_pool: Arc::new(Mutex::new(Vec::with_capacity(4))),
             };
 
             match decoder.negotiate_output_type() {
@@ -442,7 +519,7 @@ impl H264MfDecoder {
     }
 
     pub fn decode(&mut self, annex_b: &[u8]) -> Result<Vec<DecodedFrame>, String> {
-        self.decode_with_options(annex_b, true)
+        self.decode_with_target(annex_b, Some((0, 0)))
             .map(|(frames, _)| frames)
     }
 
@@ -451,36 +528,32 @@ impl H264MfDecoder {
         annex_b: &[u8],
         extract_bgra: bool,
     ) -> Result<(Vec<DecodedFrame>, Option<(u32, u32)>), String> {
+        let target = if extract_bgra { Some((0, 0)) } else { None };
+        self.decode_with_target(annex_b, target)
+    }
+
+    /// Decodes an Annex-B Access Unit, optionally extracting BGRA downscaled to fit `extract_target`.
+    /// - `None`: keeps MFT DPB reference pictures up-to-date while skipping YUV->BGRA conversion.
+    /// - `Some((0, 0))`: extracts full native resolution BGRA (`1:1`).
+    /// - `Some((max_w, max_h))`: downscales `1/2` or `1/4` during YUV->BGRA when the native frame
+    ///   is at least `2×` or `4×` larger than `(max_w, max_h)`, returning native `(width, height)`
+    ///   in the second tuple element so HUD/MP4 metadata always reflect true stream resolution.
+    pub fn decode_with_target(
+        &mut self,
+        annex_b: &[u8],
+        extract_target: Option<(u32, u32)>,
+    ) -> Result<(Vec<DecodedFrame>, Option<(u32, u32)>), String> {
         if annex_b.is_empty() {
             return Ok((Vec::new(), None));
         }
 
         unsafe {
-            let in_buf = dyn_create_memory_buffer(self.api, annex_b.len() as u32)?;
-            let mut ptr: *mut u8 = std::ptr::null_mut();
-            in_buf
-                .Lock(&mut ptr, None, None)
-                .map_err(|e| format!("Lock input buffer thất bại: {e}"))?;
-            std::ptr::copy_nonoverlapping(annex_b.as_ptr(), ptr, annex_b.len());
-            let _ = in_buf.Unlock();
-            in_buf
-                .SetCurrentLength(annex_b.len() as u32)
-                .map_err(|e| format!("SetCurrentLength thất bại: {e}"))?;
-
-            let sample = dyn_create_sample(self.api)?;
-            sample
-                .AddBuffer(&in_buf)
-                .map_err(|e| format!("AddBuffer input thất bại: {e}"))?;
-            // Provide strictly monotonic 100ns presentation timestamps (approx 15fps step)
-            const FRAME_DUR_100NS: i64 = 666_667;
-            let _ = sample.SetSampleTime(self.sample_time_100ns);
-            let _ = sample.SetSampleDuration(FRAME_DUR_100NS);
-            self.sample_time_100ns += FRAME_DUR_100NS;
+            let sample = self.acquire_input_sample(annex_b)?;
 
             if let Err(e) = self.mft.ProcessInput(0, &sample, 0) {
-                let (mut frames, mut dims) = self.drain_output(extract_bgra)?;
+                let (mut frames, mut dims) = self.drain_output(extract_target)?;
                 if self.mft.ProcessInput(0, &sample, 0).is_ok() {
-                    let (more_frames, more_dims) = self.drain_output(extract_bgra)?;
+                    let (more_frames, more_dims) = self.drain_output(extract_target)?;
                     frames.extend(more_frames);
                     if more_dims.is_some() {
                         dims = more_dims;
@@ -490,13 +563,63 @@ impl H264MfDecoder {
                 return Err(format!("ProcessInput thất bại: {e}"));
             }
 
-            self.drain_output(extract_bgra)
+            self.drain_output(extract_target)
         }
+    }
+
+    unsafe fn acquire_input_sample(&mut self, annex_b: &[u8]) -> Result<IMFSample, String> {
+        let len_u32 = annex_b.len() as u32;
+        let alloc_cap = len_u32.next_power_of_two().max(65_536);
+
+        // Reuse an input sample+buffer slot only when the MFT has released all internal
+        // references to both the IMFSample (ref == 1: our pool) and IMFMediaBuffer
+        // (ref == 2: our pool + the IMFSample).
+        let free_idx = self
+            .in_pool
+            .iter()
+            .position(|(s, b, _)| com_ref_count(s) == 1 && com_ref_count(b) == 2);
+
+        let (sample, in_buf) = if let Some(idx) = free_idx {
+            if self.in_pool[idx].2 < len_u32 {
+                let s = dyn_create_sample(self.api)?;
+                let b = dyn_create_memory_buffer(self.api, alloc_cap)?;
+                s.AddBuffer(&b)
+                    .map_err(|e| format!("AddBuffer input thất bại: {e}"))?;
+                self.in_pool[idx] = (s, b, alloc_cap);
+            }
+            let (ref s, ref b, _) = self.in_pool[idx];
+            (s.clone(), b.clone())
+        } else {
+            let s = dyn_create_sample(self.api)?;
+            let b = dyn_create_memory_buffer(self.api, alloc_cap)?;
+            s.AddBuffer(&b)
+                .map_err(|e| format!("AddBuffer input thất bại: {e}"))?;
+            if self.in_pool.len() < 8 {
+                self.in_pool.push((s.clone(), b.clone(), alloc_cap));
+            }
+            (s, b)
+        };
+
+        let mut ptr: *mut u8 = std::ptr::null_mut();
+        in_buf
+            .Lock(&mut ptr, None, None)
+            .map_err(|e| format!("Lock input buffer thất bại: {e}"))?;
+        std::ptr::copy_nonoverlapping(annex_b.as_ptr(), ptr, annex_b.len());
+        let _ = in_buf.Unlock();
+        in_buf
+            .SetCurrentLength(len_u32)
+            .map_err(|e| format!("SetCurrentLength thất bại: {e}"))?;
+
+        const FRAME_DUR_100NS: i64 = 666_667;
+        let _ = sample.SetSampleTime(self.sample_time_100ns);
+        let _ = sample.SetSampleDuration(FRAME_DUR_100NS);
+        self.sample_time_100ns += FRAME_DUR_100NS;
+        Ok(sample)
     }
 
     unsafe fn drain_output(
         &mut self,
-        extract_bgra: bool,
+        extract_target: Option<(u32, u32)>,
     ) -> Result<(Vec<DecodedFrame>, Option<(u32, u32)>), String> {
         let mut frames = Vec::new();
         let mut produced_dims: Option<(u32, u32)> = None;
@@ -550,9 +673,17 @@ impl H264MfDecoder {
                     const MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE: u32 = 0x0000_0300;
                     if (output_buffers[0].dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE) == 0 {
                         if let Some(sample) = produced_sample {
-                            if extract_bgra {
-                                if let Some(frame) = self.extract_bgra_from_sample(&sample) {
-                                    produced_dims = Some((frame.width, frame.height));
+                            if let Some(target_wh) = extract_target {
+                                if let Some(frame) =
+                                    self.extract_bgra_from_sample(&sample, target_wh)
+                                {
+                                    let native_wh =
+                                        if self.display_width > 0 && self.display_height > 0 {
+                                            (self.display_width, self.display_height)
+                                        } else {
+                                            (frame.width, frame.height)
+                                        };
+                                    produced_dims = Some(native_wh);
                                     frames.push(frame);
                                 }
                             } else {
@@ -592,7 +723,11 @@ impl H264MfDecoder {
         Ok((frames, produced_dims))
     }
 
-    unsafe fn extract_bgra_from_sample(&self, sample: &IMFSample) -> Option<DecodedFrame> {
+    unsafe fn extract_bgra_from_sample(
+        &self,
+        sample: &IMFSample,
+        target_wh: (u32, u32),
+    ) -> Option<DecodedFrame> {
         let buf = sample.ConvertToContiguousBuffer().ok()?;
         let mut ptr: *mut u8 = std::ptr::null_mut();
         let mut cur_len = 0u32;
@@ -612,7 +747,7 @@ impl H264MfDecoder {
         let frame = if all_zero_y {
             None
         } else {
-            nv12_to_bgra(
+            nv12_to_bgra_scaled(
                 data,
                 self.coded_width,
                 self.coded_height,
@@ -621,6 +756,8 @@ impl H264MfDecoder {
                 self.crop_y,
                 self.display_width,
                 self.display_height,
+                target_wh,
+                Some(&self.bgra_pool),
             )
         };
 
@@ -629,8 +766,17 @@ impl H264MfDecoder {
     }
 }
 
+#[inline(always)]
+fn yuv_to_bgra_pixel(dst: &mut [u8], y_val: i32, r_uv: i32, g_uv: i32, b_uv: i32) {
+    let c = (y_val - 16).max(0) * 298;
+    dst[0] = ((c + b_uv) >> 8).clamp(0, 255) as u8;
+    dst[1] = ((c + g_uv) >> 8).clamp(0, 255) as u8;
+    dst[2] = ((c + r_uv) >> 8).clamp(0, 255) as u8;
+    dst[3] = 255;
+}
+
 #[allow(clippy::too_many_arguments)]
-fn nv12_to_bgra(
+fn nv12_to_bgra_scaled(
     data: &[u8],
     coded_w: u32,
     coded_h: u32,
@@ -639,6 +785,8 @@ fn nv12_to_bgra(
     crop_y: u32,
     disp_w: u32,
     disp_h: u32,
+    target_wh: (u32, u32),
+    pool: Option<&BgraPool>,
 ) -> Option<DecodedFrame> {
     if disp_w == 0 || disp_h == 0 || coded_w == 0 || coded_h == 0 {
         return None;
@@ -648,56 +796,189 @@ fn nv12_to_bgra(
     let coded_h_usize = coded_h as usize;
     let uv_plane_offset = stride * coded_h_usize;
 
-    let out_w = disp_w as usize;
-    let out_h = disp_h as usize;
-    let cx = crop_x as usize;
-    let cy = crop_y as usize;
-
     let required_bytes = uv_plane_offset + stride * (coded_h_usize / 2);
     if data.len() < uv_plane_offset || data.len() < required_bytes.saturating_sub(stride) {
         return None;
     }
 
-    let sx_end = cx + out_w;
-    let uv_end = ((cx + out_w.saturating_sub(1)) & !1) + 2;
-    let mut bgra = vec![0u8; out_w * out_h * 4];
-    for y in 0..out_h {
-        let src_y_row = (y + cy) * stride;
-        let src_uv_row = uv_plane_offset + ((y + cy) / 2) * stride;
-        if src_y_row + sx_end > data.len() || src_uv_row + uv_end > data.len() {
-            break;
+    let (max_w, max_h) = target_wh;
+    let scale: usize = if max_w > 0 && max_h > 0 {
+        if disp_w >= max_w.saturating_mul(4)
+            && disp_h >= max_h.saturating_mul(4)
+            && disp_w >= 640
+            && disp_h >= 360
+        {
+            4
+        } else if disp_w >= max_w.saturating_mul(2)
+            && disp_h >= max_h.saturating_mul(2)
+            && disp_w >= 320
+            && disp_h >= 180
+        {
+            2
+        } else {
+            1
         }
-        let y_slice = &data[src_y_row..src_y_row + sx_end];
-        let uv_slice = &data[src_uv_row..src_uv_row + uv_end];
-        let dst_row = y * out_w * 4;
-        let dst_slice = &mut bgra[dst_row..dst_row + out_w * 4];
+    } else {
+        1
+    };
 
-        for x in 0..out_w {
-            let sx = x + cx;
-            let y_val = y_slice[sx] as i32;
-            let uv_base = sx & !1;
-            let u_val = uv_slice[uv_base] as i32 - 128;
-            let v_val = uv_slice[uv_base + 1] as i32 - 128;
+    let out_w = (disp_w as usize) / scale;
+    let out_h = (disp_h as usize) / scale;
+    if out_w == 0 || out_h == 0 {
+        return None;
+    }
 
-            // Fast integer BT.601 limited-range YUV -> BGR (Win32 32-bit DIB order)
-            let c = (y_val - 16).max(0) * 298;
-            let r = (c + 409 * v_val + 128) >> 8;
-            let g = (c - 100 * u_val - 208 * v_val + 128) >> 8;
-            let b = (c + 516 * u_val + 128) >> 8;
+    let cx = crop_x as usize;
+    let cy = crop_y as usize;
+    let needed = out_w * out_h * 4;
+    let mut bgra = acquire_pooled_bgra(pool, needed);
 
-            let d = x * 4;
-            dst_slice[d] = b.clamp(0, 255) as u8;
-            dst_slice[d + 1] = g.clamp(0, 255) as u8;
-            dst_slice[d + 2] = r.clamp(0, 255) as u8;
-            dst_slice[d + 3] = 255;
+    if scale == 1 {
+        let sx_end = cx + out_w;
+        let uv_end = ((cx + out_w.saturating_sub(1)) & !1) + 2;
+        for y in 0..out_h {
+            let src_y_row = (y + cy) * stride;
+            let src_uv_row = uv_plane_offset + ((y + cy) / 2) * stride;
+            if src_y_row + sx_end > data.len() || src_uv_row + uv_end > data.len() {
+                break;
+            }
+            let y_slice = &data[src_y_row..src_y_row + sx_end];
+            let uv_slice = &data[src_uv_row..src_uv_row + uv_end];
+            let dst_row = y * out_w * 4;
+            let dst_slice = &mut bgra[dst_row..dst_row + out_w * 4];
+
+            if (cx & 1) == 0 {
+                let pairs = out_w / 2;
+                for (ix, dst_pair) in dst_slice[..pairs * 8].chunks_exact_mut(8).enumerate() {
+                    let sx = cx + ix * 2;
+                    let u_val = uv_slice[sx] as i32 - 128;
+                    let v_val = uv_slice[sx + 1] as i32 - 128;
+                    let r_uv = 409 * v_val + 128;
+                    let g_uv = -100 * u_val - 208 * v_val + 128;
+                    let b_uv = 516 * u_val + 128;
+
+                    yuv_to_bgra_pixel(&mut dst_pair[0..4], y_slice[sx] as i32, r_uv, g_uv, b_uv);
+                    yuv_to_bgra_pixel(
+                        &mut dst_pair[4..8],
+                        y_slice[sx + 1] as i32,
+                        r_uv,
+                        g_uv,
+                        b_uv,
+                    );
+                }
+                if (out_w & 1) != 0 {
+                    let x = out_w - 1;
+                    let sx = cx + x;
+                    let uv_base = sx & !1;
+                    let u_val = uv_slice[uv_base] as i32 - 128;
+                    let v_val = uv_slice[uv_base + 1] as i32 - 128;
+                    yuv_to_bgra_pixel(
+                        &mut dst_slice[x * 4..x * 4 + 4],
+                        y_slice[sx] as i32,
+                        409 * v_val + 128,
+                        -100 * u_val - 208 * v_val + 128,
+                        516 * u_val + 128,
+                    );
+                }
+            } else {
+                for (x, dst_px) in dst_slice.chunks_exact_mut(4).enumerate() {
+                    let sx = x + cx;
+                    let uv_base = sx & !1;
+                    let u_val = uv_slice[uv_base] as i32 - 128;
+                    let v_val = uv_slice[uv_base + 1] as i32 - 128;
+                    yuv_to_bgra_pixel(
+                        dst_px,
+                        y_slice[sx] as i32,
+                        409 * v_val + 128,
+                        -100 * u_val - 208 * v_val + 128,
+                        516 * u_val + 128,
+                    );
+                }
+            }
+        }
+    } else if scale == 2 {
+        let sx_end = cx + out_w * 2;
+        let uv_end = ((cx + (out_w * 2).saturating_sub(1)) & !1) + 2;
+        for oy in 0..out_h {
+            let sy = cy + oy * 2;
+            let src_y0 = sy * stride;
+            let src_y1 = (sy + 1) * stride;
+            let src_uv = uv_plane_offset + (sy / 2) * stride;
+            if src_y1 + sx_end > data.len() || src_uv + uv_end > data.len() {
+                break;
+            }
+            let y0 = &data[src_y0..src_y0 + sx_end];
+            let y1 = &data[src_y1..src_y1 + sx_end];
+            let uv = &data[src_uv..src_uv + uv_end];
+            let dst_row = oy * out_w * 4;
+            let dst_slice = &mut bgra[dst_row..dst_row + out_w * 4];
+
+            for (ox, dst_px) in dst_slice.chunks_exact_mut(4).enumerate() {
+                let sx = cx + ox * 2;
+                let y_avg = ((y0[sx] as i32
+                    + y0[sx + 1] as i32
+                    + y1[sx] as i32
+                    + y1[sx + 1] as i32
+                    + 2)
+                    >> 2) as i32;
+                let uv_base = sx & !1;
+                let u_val = uv[uv_base] as i32 - 128;
+                let v_val = uv[uv_base + 1] as i32 - 128;
+                yuv_to_bgra_pixel(
+                    dst_px,
+                    y_avg,
+                    409 * v_val + 128,
+                    -100 * u_val - 208 * v_val + 128,
+                    516 * u_val + 128,
+                );
+            }
+        }
+    } else {
+        // scale == 4 (quarter resolution, e.g. 1920x1080 -> 480x270)
+        let sx_end = cx + out_w * 4;
+        let uv_end = ((cx + (out_w * 4).saturating_sub(1)) & !1) + 2;
+        for oy in 0..out_h {
+            let sy = cy + oy * 4;
+            let src_y0 = sy * stride;
+            let src_y2 = (sy + 2) * stride;
+            let src_uv = uv_plane_offset + ((sy + 1) / 2) * stride;
+            if src_y2 + sx_end > data.len() || src_uv + uv_end > data.len() {
+                break;
+            }
+            let y0 = &data[src_y0..src_y0 + sx_end];
+            let y2 = &data[src_y2..src_y2 + sx_end];
+            let uv = &data[src_uv..src_uv + uv_end];
+            let dst_row = oy * out_w * 4;
+            let dst_slice = &mut bgra[dst_row..dst_row + out_w * 4];
+
+            for (ox, dst_px) in dst_slice.chunks_exact_mut(4).enumerate() {
+                let sx = cx + ox * 4;
+                let y_avg = ((y0[sx] as i32
+                    + y0[sx + 2] as i32
+                    + y2[sx] as i32
+                    + y2[sx + 2] as i32
+                    + 2)
+                    >> 2) as i32;
+                let uv_base = (sx + 1) & !1;
+                let u_val = uv[uv_base] as i32 - 128;
+                let v_val = uv[uv_base + 1] as i32 - 128;
+                yuv_to_bgra_pixel(
+                    dst_px,
+                    y_avg,
+                    409 * v_val + 128,
+                    -100 * u_val - 208 * v_val + 128,
+                    516 * u_val + 128,
+                );
+            }
         }
     }
 
-    Some(DecodedFrame {
-        width: disp_w,
-        height: disp_h,
+    Some(DecodedFrame::with_pool(
+        out_w as u32,
+        out_h as u32,
         bgra,
-    })
+        pool.cloned(),
+    ))
 }
 
 #[cfg(test)]
@@ -714,6 +995,63 @@ mod tests {
             let (frames_extract, dims_extract) = decoder.decode_with_options(&[], true).unwrap();
             assert!(frames_extract.is_empty());
             assert!(dims_extract.is_none());
+        }
+    }
+
+    #[test]
+    fn test_nv12_downscale_and_bgra_pool_recycle() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let nv12_len = (w * h * 3 / 2) as usize;
+        let mut nv12 = vec![128u8; nv12_len];
+        for b in &mut nv12[..(w * h) as usize] {
+            *b = 180;
+        }
+        let pool: BgraPool = Arc::new(Mutex::new(Vec::new()));
+
+        // 1:1 full resolution when target is (0, 0)
+        let full = nv12_to_bgra_scaled(&nv12, w, h, w as i32, 0, 0, w, h, (0, 0), Some(&pool))
+            .expect("full decode");
+        assert_eq!((full.width, full.height), (1920, 1080));
+        assert_eq!(full.bgra.len(), 1920 * 1080 * 4);
+        drop(full);
+        assert_eq!(pool.lock().unwrap().len(), 1);
+
+        // 1/2 downscale when tile is ~600x340 (3x3 grid)
+        let half = nv12_to_bgra_scaled(&nv12, w, h, w as i32, 0, 0, w, h, (600, 340), Some(&pool))
+            .expect("half decode");
+        assert_eq!((half.width, half.height), (960, 540));
+        assert_eq!(half.bgra.len(), 960 * 540 * 4);
+        assert_eq!(pool.lock().unwrap().len(), 0); // Reused the pooled buffer!
+
+        // 1/4 downscale when tile is ~440x240 (4x4 grid)
+        let quarter =
+            nv12_to_bgra_scaled(&nv12, w, h, w as i32, 0, 0, w, h, (440, 240), Some(&pool))
+                .expect("quarter decode");
+        assert_eq!((quarter.width, quarter.height), (480, 270));
+        assert_eq!(quarter.bgra.len(), 480 * 270 * 4);
+        drop(half);
+        drop(quarter);
+        assert_eq!(pool.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_com_ref_count_on_mf_sample() {
+        if let Ok(api) = load_mfplat() {
+            unsafe {
+                let _ = (api.mf_startup)(MF_VERSION, MFSTARTUP_LITE);
+                let s = dyn_create_sample(api).unwrap();
+                let b = dyn_create_memory_buffer(api, 65_536).unwrap();
+                assert_eq!(com_ref_count(&s), 1);
+                assert_eq!(com_ref_count(&b), 1);
+                s.AddBuffer(&b).unwrap();
+                assert_eq!(com_ref_count(&s), 1);
+                assert_eq!(com_ref_count(&b), 2);
+                let s_clone = s.clone();
+                assert_eq!(com_ref_count(&s), 2);
+                drop(s_clone);
+                assert_eq!(com_ref_count(&s), 1);
+            }
         }
     }
 }

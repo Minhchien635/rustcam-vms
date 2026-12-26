@@ -6,9 +6,9 @@ Phần mềm **Xem & Quản Lí Camera Đa Hãng** viết hoàn toàn bằng **R
 
 ## 1. Điểm nổi bật
 
-- **1 file `.exe` duy nhất, siêu nhẹ**: RAM ~32–35 MB khi chờ, tự đo cấu hình CPU/RAM & kích thước màn hình để chọn lưới tối ưu và tránh quá tải.
+- **1 file `.exe` duy nhất, siêu nhẹ**: RAM ~32–35 MB khi chờ, hỗ trợ không gian bộ nhớ 4 GB (`/LARGEADDRESSAWARE`), tái sử dụng buffer giải mã & GDI Backbuffer, hạ mẫu `NV12 → BGRA` thông minh theo kích thước ô lưới và chỉ vẽ lại những ô có hình mới.
 - **Bảo mật mật khẩu cục bộ & di động**: mã hóa mật khẩu bằng **ChaCha20-HMAC-SHA256** (`enc1:...`, copy được giữa các máy Windows 7–11); tự nâng cấp từ file `dpapi:...` cũ; hỗ trợ tùy chọn không lưu mật khẩu (hỏi lại mỗi lần mở).
-- **Nhẹ tải cho môi trường dùng chung đầu ghi**: ưu tiên Sub-stream (SD) ở lưới nhiều ô, tự `TEARDOWN` luồng khuất, cache xác thực HTTP/RTSP Digest, giãn cách bắt tay theo hãng, giãn chu kỳ poll `35s` kèm backoff, tự tạm ngắt luồng sau 60s thu nhỏ xuống Taskbar.
+- **Nhẹ tải cho môi trường dùng chung đầu ghi**: ưu tiên Sub-stream (SD) ở lưới nhiều ô (tự gợi ý link Sub-stream cho cả camera RTSP rời), tái sử dụng kết nối HTTP Keep-Alive, tự `TEARDOWN` luồng khuất, cache xác thực HTTP/RTSP Digest, giãn cách bắt tay theo hãng, giãn chu kỳ poll `35s` kèm backoff, tự tạm ngắt luồng sau 60s thu nhỏ xuống Taskbar.
 - **Tự động lưu & khôi phục phiên xem**: lưu kích thước lưới, đúng từng ô camera, chất lượng luồng, chế độ tiết kiệm CPU và trạng thái phóng to cửa sổ. Khi mở lại, giữ nguyên y hệt và **chỉ tự thay** ô có đầu ghi tắt hoặc kênh offline.
 - **Xác nhận an toàn**: mọi thao tác sửa, xóa, ghi tên/OSD lên đầu ghi hoặc dừng ô đang ghi hình MP4 đều hỏi xác nhận trước.
 - **Chống mở trùng cửa sổ (Single-Instance)**: mở lại app khi đang chạy sẽ tự đưa cửa sổ cũ lên trước.
@@ -25,7 +25,7 @@ Phần mềm **Xem & Quản Lí Camera Đa Hãng** viết hoàn toàn bằng **R
 | **ONVIF Quốc tế (`Onvif` Profile S/G)** | Có | Có (tự gom Main/Sub) | Cơ bản | Chỉnh qua Web | Profile G (nếu hỗ trợ) | `12` / tối đa `16` |
 | **Camera IP RTSP lẻ (`+ Camera RTSP`)** | Có | Thêm thủ công | - | - | - | Theo cấu hình PC |
 
-> **Lưu ý:** Hỗ trợ **H.264** gốc trên mọi bản Windows 7 SP1–11 (kể cả ghi hình MP4). Với camera **H.265 / HEVC**, app hỗ trợ xem trực tiếp, xem lại & chụp ảnh PNG trên **Windows 10/11** khi máy đã cài **HEVC Video Extensions** từ Microsoft Store (chưa hỗ trợ ghi MP4 trực tiếp cho H.265; Windows 7 không có sẵn H.265).
+> **Lưu ý:** Hỗ trợ **H.264** gốc trên mọi bản Windows 7 SP1–11. Với camera **H.265 / HEVC**, app hỗ trợ xem trực tiếp, xem lại, chụp ảnh PNG & **ghi hình MP4 trực tiếp (`hvc1`, hỗ trợ file > 4 GB `co64`)** trên **Windows 10/11** khi máy đã cài **HEVC Video Extensions** từ Microsoft Store (Windows 7 không tích hợp sẵn giải mã H.265).
 
 ---
 

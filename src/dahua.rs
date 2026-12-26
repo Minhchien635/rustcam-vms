@@ -1,3 +1,4 @@
+use crate::http_keepalive::send_http_keepalive;
 use crate::nvr::{PlaybackSearchResult, RecordingSegment};
 use crate::nvms::{
     CameraChannel, ChannelOsdConfig, ChannelType, DeviceSystemInfo, DiskInfo, MotionStatus,
@@ -6,8 +7,6 @@ use crate::nvms::{
 use base64::Engine;
 use md5::{Digest, Md5};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -53,22 +52,10 @@ impl DahuaClient {
         auth_header: &str,
     ) -> Result<(u16, String, Vec<u8>), String> {
         let addr_str = format!("{}:{}", self.host, self.http_port);
-        let sock_addr = addr_str
-            .to_socket_addrs()
-            .map_err(|e| format!("Không phân giải được địa chỉ {addr_str}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("Không tìm thấy IP cho {addr_str}"))?;
-
-        let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(4))
-            .map_err(|e| format!("Lỗi kết nối tới http://{addr_str}{path}: {e}"))?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
         let host_hdr = if self.http_port == 80 {
             self.host.clone()
         } else {
-            addr_str.clone()
+            addr_str
         };
 
         let req = format!(
@@ -76,49 +63,17 @@ impl DahuaClient {
              Host: {host_hdr}\r\n\
              Authorization: {auth_header}\r\n\
              User-Agent: RustCamVMS/1.0\r\n\
-             Connection: close\r\n\r\n"
+             Connection: keep-alive\r\n\r\n"
         );
 
-        stream
-            .write_all(req.as_bytes())
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("Lỗi gửi yêu cầu GET {path}: {e}"))?;
-
-        let mut raw_resp = Vec::with_capacity(4096);
-        stream
-            .read_to_end(&mut raw_resp)
-            .map_err(|e| format!("Lỗi đọc phản hồi từ {path}: {e}"))?;
-
-        let header_end = raw_resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| {
-                format!(
-                    "Phản hồi HTTP không hợp lệ từ {path} ({} bytes)",
-                    raw_resp.len()
-                )
-            })?;
-
-        let header_str = String::from_utf8_lossy(&raw_resp[..header_end]).into_owned();
-        let status_line = header_str.lines().next().unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-
-        let body_raw = &raw_resp[header_end + 4..];
-        let is_chunked = header_str.lines().any(|l| {
-            let lower = l.to_lowercase();
-            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-        });
-        let decoded_body = if is_chunked {
-            decode_chunked(body_raw)
-        } else {
-            body_raw.to_vec()
-        };
-
-        Ok((status_code, header_str, decoded_body))
+        send_http_keepalive(
+            &self.host,
+            self.http_port,
+            &req,
+            &[],
+            Duration::from_secs(8),
+            path,
+        )
     }
 
     pub fn get(&self, path: &str) -> Result<String, String> {
@@ -905,32 +860,6 @@ fn url_encode_component(input: &str) -> String {
         } else {
             out.push_str(&format!("%{b:02X}"));
         }
-    }
-    out
-}
-
-fn decode_chunked(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        let Some(crlf_rel) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_line = String::from_utf8_lossy(&data[pos..pos + crlf_rel]);
-        let hex = size_line.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
-            break;
-        };
-        if chunk_len == 0 {
-            break;
-        }
-        pos += crlf_rel + 2;
-        if pos + chunk_len > data.len() {
-            out.extend_from_slice(&data[pos..]);
-            break;
-        }
-        out.extend_from_slice(&data[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
     }
     out
 }

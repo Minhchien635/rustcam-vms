@@ -81,7 +81,7 @@ fn main() {
                      VALUE \"OriginalFilename\", \"camera-app.exe\"\r\n\
                      VALUE \"ProductName\", \"RustCam VMS\"\r\n\
                      VALUE \"ProductVersion\", \"1.0.0\"\r\n\
-                     VALUE \"Comments\", \"Hỗ trợ Hikvision ISAPI, Dahua/KBVision CGI, TVT NVMS-9000, ONVIF Profile S/G, RTSP H.264 (Windows 7 SP1 - Windows 11)\"\r\n\
+                     VALUE \"Comments\", \"Hỗ trợ Hikvision ISAPI, Dahua/KBVision CGI, TVT NVMS-9000, ONVIF Profile S/G, RTSP H.264/H.265 (Windows 7 SP1 - Windows 11)\"\r\n\
                  END\r\n\
              END\r\n\
              BLOCK \"VarFileInfo\"\r\n\
@@ -108,6 +108,7 @@ fn main() {
     assert!(status.success(), "rc.exe failed with status: {status}");
 
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    println!("cargo:rustc-link-arg-bins=/LARGEADDRESSAWARE");
 }
 
 fn escape_rc_path(path: &Path) -> String {

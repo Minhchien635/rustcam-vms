@@ -121,8 +121,189 @@ struct RtspResponse {
     body: Vec<u8>,
 }
 
+const RTSP_RX_BUF_SIZE: usize = 32 * 1024;
+
+struct RtspSocket {
+    inner: TcpStream,
+    buf: Box<[u8; RTSP_RX_BUF_SIZE]>,
+    pos: usize,
+    len: usize,
+}
+
+impl RtspSocket {
+    fn new(inner: TcpStream) -> Self {
+        Self {
+            inner,
+            buf: Box::new([0u8; RTSP_RX_BUF_SIZE]),
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.inner.set_read_timeout(dur)
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> std::io::Result<()> {
+        self.inner.write_all(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+
+    #[inline]
+    fn read_first_byte(&mut self) -> std::io::Result<u8> {
+        if self.pos < self.len {
+            let b = self.buf[self.pos];
+            self.pos += 1;
+            return Ok(b);
+        }
+        self.pos = 0;
+        self.len = 0;
+        let n = self.inner.read(&mut self.buf[..])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "Kết nối RTSP đóng đột ngột",
+            ));
+        }
+        self.len = n;
+        self.pos = 1;
+        Ok(self.buf[0])
+    }
+
+    fn read_exact_mid_packet(
+        &mut self,
+        mut dst: &mut [u8],
+        max_stall: Duration,
+    ) -> std::io::Result<()> {
+        let avail = self.len.saturating_sub(self.pos);
+        if avail > 0 {
+            let take = avail.min(dst.len());
+            dst[..take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            dst = &mut dst[take..];
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+
+        let mut stall_start = Instant::now();
+        while !dst.is_empty() {
+            if dst.len() >= RTSP_RX_BUF_SIZE {
+                match self.inner.read(dst) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "Kết nối RTSP đóng đột ngột",
+                        ));
+                    }
+                    Ok(n) => {
+                        dst = &mut dst[n..];
+                        stall_start = Instant::now();
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        if stall_start.elapsed() >= max_stall {
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                self.pos = 0;
+                self.len = 0;
+                match self.inner.read(&mut self.buf[..]) {
+                    Ok(0) => {
+                        return Err(std::io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "Kết nối RTSP đóng đột ngột",
+                        ));
+                    }
+                    Ok(n) => {
+                        self.len = n;
+                        let take = n.min(dst.len());
+                        dst[..take].copy_from_slice(&self.buf[..take]);
+                        self.pos = take;
+                        dst = &mut dst[take..];
+                        stall_start = Instant::now();
+                    }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        if stall_start.elapsed() >= max_stall {
+                            return Err(e);
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_until_header_end(
+        &mut self,
+        initial: Option<u8>,
+        max_header: usize,
+        max_stall: Duration,
+    ) -> std::io::Result<Vec<u8>> {
+        let mut hdr = Vec::with_capacity(512);
+        if let Some(first) = initial {
+            hdr.push(first);
+        }
+        let mut stall_start = Instant::now();
+        while hdr.len() < max_header {
+            if self.pos < self.len {
+                let b = self.buf[self.pos];
+                self.pos += 1;
+                hdr.push(b);
+                if hdr.ends_with(b"\r\n\r\n") {
+                    return Ok(hdr);
+                }
+                continue;
+            }
+            self.pos = 0;
+            self.len = 0;
+            match self.inner.read(&mut self.buf[..]) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::UnexpectedEof,
+                        "Kết nối RTSP đóng khi đọc header",
+                    ));
+                }
+                Ok(n) => {
+                    self.len = n;
+                    stall_start = Instant::now();
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
+                    ) =>
+                {
+                    if stall_start.elapsed() >= max_stall {
+                        return Err(e);
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(hdr)
+    }
+}
+
 pub struct RtspClient {
-    stream: TcpStream,
+    stream: RtspSocket,
+    rtp_pkt_buf: Vec<u8>,
     cseq: u32,
     session_id: String,
     control_base: String,
@@ -242,7 +423,8 @@ impl RtspClient {
         };
 
         let mut client = Self {
-            stream,
+            stream: RtspSocket::new(stream),
+            rtp_pkt_buf: Vec::with_capacity(8192),
             cseq: 0,
             session_id: String::new(),
             control_base: parsed.clean_url.clone(),
@@ -425,54 +607,57 @@ impl RtspClient {
                 self.last_keepalive = Instant::now();
             }
 
-            let mut first_byte = [0u8; 1];
-            match self.stream.read_exact(&mut first_byte) {
-                Ok(()) => {}
+            let first_byte = match self.stream.read_first_byte() {
+                Ok(b) => b,
                 Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
                     return Ok(None);
                 }
                 Err(e) => {
                     return Err(format!("Mất kết nối luồng RTSP: {e}"));
                 }
-            }
+            };
 
-            if first_byte[0] == 0x24 {
+            if first_byte == 0x24 {
                 // Interleaved RTP/RTCP frame: '$' <channel> <len_hi> <len_lo> <payload>
                 let mut hdr = [0u8; 3];
-                read_exact_mid_packet(&mut self.stream, &mut hdr, Duration::from_secs(12))
+                self.stream
+                    .read_exact_mid_packet(&mut hdr, Duration::from_secs(12))
                     .map_err(|e| format!("Lỗi đọc header interleaved RTP: {e}"))?;
                 let channel = hdr[0];
                 let pkt_len = u16::from_be_bytes([hdr[1], hdr[2]]) as usize;
-                let mut payload = vec![0u8; pkt_len];
-                if pkt_len > 0 {
-                    read_exact_mid_packet(&mut self.stream, &mut payload, Duration::from_secs(12))
-                        .map_err(|e| format!("Lỗi đọc payload RTP ({pkt_len} bytes): {e}"))?;
+                let mut pkt_buf = std::mem::take(&mut self.rtp_pkt_buf);
+                pkt_buf.resize(pkt_len, 0);
+                let read_res = if pkt_len > 0 {
+                    self.stream
+                        .read_exact_mid_packet(&mut pkt_buf[..pkt_len], Duration::from_secs(12))
+                } else {
+                    Ok(())
+                };
+                if let Err(e) = read_res {
+                    self.rtp_pkt_buf = pkt_buf;
+                    return Err(format!("Lỗi đọc payload RTP ({pkt_len} bytes): {e}"));
                 }
-                if channel == 0 {
-                    if let Some(frame) = self.process_rtp_packet(&payload) {
-                        return Ok(Some(frame));
-                    }
+                let maybe_frame = if channel == 0 {
+                    self.process_rtp_packet(&pkt_buf[..pkt_len])
+                } else {
+                    None
+                };
+                self.rtp_pkt_buf = pkt_buf;
+                if let Some(frame) = maybe_frame {
+                    return Ok(Some(frame));
                 }
             } else {
                 // Non-'$' bytes: interleaved RTSP response (e.g. reply to OPTIONS keepalive)
-                self.skip_rtsp_reply_after_first_byte(first_byte[0])?;
+                self.skip_rtsp_reply_after_first_byte(first_byte)?;
             }
         }
     }
 
     fn skip_rtsp_reply_after_first_byte(&mut self, first: u8) -> Result<(), String> {
-        let mut buf = Vec::with_capacity(512);
-        buf.push(first);
-        let mut b = [0u8; 1];
-        let max_header = 8192;
-        while buf.len() < max_header {
-            read_exact_mid_packet(&mut self.stream, &mut b, Duration::from_secs(12))
-                .map_err(|e| format!("Lỗi đọc phản hồi keepalive RTSP: {e}"))?;
-            buf.push(b[0]);
-            if buf.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
+        let buf = self
+            .stream
+            .read_until_header_end(Some(first), 8192, Duration::from_secs(12))
+            .map_err(|e| format!("Lỗi đọc phản hồi keepalive RTSP: {e}"))?;
         let header_str = String::from_utf8_lossy(&buf);
         let mut content_len = 0usize;
         for line in header_str.lines() {
@@ -483,9 +668,13 @@ impl RtspClient {
             }
         }
         if content_len > 0 && content_len < 1_048_576 {
-            let mut body = vec![0u8; content_len];
-            read_exact_mid_packet(&mut self.stream, &mut body, Duration::from_secs(12))
-                .map_err(|e| format!("Lỗi đọc body keepalive RTSP: {e}"))?;
+            let mut body = std::mem::take(&mut self.rtp_pkt_buf);
+            body.resize(content_len, 0);
+            let res = self
+                .stream
+                .read_exact_mid_packet(&mut body[..content_len], Duration::from_secs(12));
+            self.rtp_pkt_buf = body;
+            res.map_err(|e| format!("Lỗi đọc body keepalive RTSP: {e}"))?;
         }
         Ok(())
     }
@@ -878,52 +1067,10 @@ impl Drop for RtspClient {
     }
 }
 
-fn read_exact_mid_packet(
-    stream: &mut TcpStream,
-    mut buf: &mut [u8],
-    max_stall: Duration,
-) -> std::io::Result<()> {
-    let mut stall_start = Instant::now();
-    while !buf.is_empty() {
-        match stream.read(buf) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "Kết nối RTSP đóng đột ngột",
-                ));
-            }
-            Ok(n) => {
-                buf = &mut buf[n..];
-                stall_start = Instant::now();
-            }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    ErrorKind::TimedOut | ErrorKind::WouldBlock | ErrorKind::Interrupted
-                ) =>
-            {
-                if stall_start.elapsed() >= max_stall {
-                    return Err(e);
-                }
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-fn read_rtsp_response(stream: &mut TcpStream) -> Result<RtspResponse, String> {
-    let mut header_bytes = Vec::with_capacity(1024);
-    let mut b = [0u8; 1];
-    while header_bytes.len() < 16384 {
-        stream
-            .read_exact(&mut b)
-            .map_err(|e| format!("Lỗi đọc phản hồi RTSP: {e}"))?;
-        header_bytes.push(b[0]);
-        if header_bytes.ends_with(b"\r\n\r\n") {
-            break;
-        }
-    }
+fn read_rtsp_response(stream: &mut RtspSocket) -> Result<RtspResponse, String> {
+    let header_bytes = stream
+        .read_until_header_end(None, 16384, Duration::from_secs(5))
+        .map_err(|e| format!("Lỗi đọc phản hồi RTSP: {e}"))?;
 
     let header_text = String::from_utf8_lossy(&header_bytes);
     let mut lines = header_text.split("\r\n");
@@ -952,7 +1099,7 @@ fn read_rtsp_response(stream: &mut TcpStream) -> Result<RtspResponse, String> {
     let mut body = vec![0u8; content_length];
     if content_length > 0 {
         stream
-            .read_exact(&mut body)
+            .read_exact_mid_packet(&mut body, Duration::from_secs(5))
             .map_err(|e| format!("Lỗi đọc nội dung phản hồi RTSP ({content_length} bytes): {e}"))?;
     }
 
@@ -962,6 +1109,152 @@ fn read_rtsp_response(stream: &mut TcpStream) -> Result<RtspResponse, String> {
         headers,
         body,
     })
+}
+
+/// Automatically suggests a companion Sub-stream RTSP URL from a Main-stream RTSP URL
+/// across common IP camera & NVR conventions (Hikvision/HiLook, Dahua/KBVision/Imou,
+/// TVT NVMS, Uniview, TP-Link Tapo/VIGI, Reolink, and generic ONVIF paths).
+pub fn suggest_sub_stream_url(main_url: &str) -> Option<String> {
+    let trimmed = main_url.trim();
+    if trimmed.len() < 10 || !trimmed[..7].eq_ignore_ascii_case("rtsp://") {
+        return None;
+    }
+    let after_scheme = &trimmed[7..];
+    let slash_rel = after_scheme.find('/')?;
+    let slash_idx = 7 + slash_rel;
+    let authority = &trimmed[..slash_idx];
+    let path_and_query = &trimmed[slash_idx..];
+
+    let (path, query) = match path_and_query.find('?') {
+        Some(q) => (&path_and_query[..q], &path_and_query[q..]),
+        None => (path_and_query, ""),
+    };
+
+    // 1. Parameter conventions in query or path (Dahua subtype=0, TVT /chID=1&streamType=main)
+    let pq_lower = path_and_query.to_ascii_lowercase();
+    if let Some(pos) = pq_lower.find("subtype=0") {
+        let after = pos + "subtype=0".len();
+        if after == pq_lower.len() || !pq_lower.as_bytes()[after].is_ascii_digit() {
+            return Some(format!(
+                "{authority}{}subtype=1{}",
+                &path_and_query[..pos],
+                &path_and_query[after..]
+            ));
+        }
+    }
+    if let Some(pos) = pq_lower.find("streamtype=main") {
+        let key_orig = &path_and_query[pos..pos + "streamtype=".len()];
+        let after = pos + "streamtype=main".len();
+        return Some(format!(
+            "{authority}{}{key_orig}sub{}",
+            &path_and_query[..pos],
+            &path_and_query[after..]
+        ));
+    }
+    if !query.is_empty() {
+        let q_lower = query.to_ascii_lowercase();
+        if let Some(pos) = q_lower.find("stream=0") {
+            let after = pos + "stream=0".len();
+            if after == q_lower.len() || !q_lower.as_bytes()[after].is_ascii_digit() {
+                return Some(format!(
+                    "{authority}{path}{}stream=1{}",
+                    &query[..pos],
+                    &query[after..]
+                ));
+            }
+        }
+    }
+
+    let p_lower = path.to_ascii_lowercase();
+
+    // 2. Hikvision ISAPI: /Streaming/Channels/101 -> /Streaming/Channels/102 (or /1 -> /2)
+    if let Some(pos) = p_lower.find("/streaming/channels/") {
+        let num_start = pos + "/streaming/channels/".len();
+        let rest = &path[num_start..];
+        let num_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if num_len > 0 {
+            if let Ok(ch_code) = rest[..num_len].parse::<u32>() {
+                let new_code = if ch_code >= 101 && ch_code % 100 == 1 {
+                    Some(ch_code + 1)
+                } else if ch_code == 1 {
+                    Some(2)
+                } else {
+                    None
+                };
+                if let Some(nc) = new_code {
+                    return Some(format!(
+                        "{authority}{}{}{nc}{}{query}",
+                        &path[..pos],
+                        &path[pos..num_start],
+                        &rest[num_len..]
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Legacy Hikvision: /h264/ch1/main/av_stream -> /h264/ch1/sub/av_stream
+    if let Some(pos) = p_lower.find("/main/av_stream") {
+        return Some(format!(
+            "{authority}{}/sub/av_stream{}{query}",
+            &path[..pos],
+            &path[pos + "/main/av_stream".len()..]
+        ));
+    }
+
+    // 4. Uniview (UNV): /unicast/c1/s0/live -> /unicast/c1/s1/live, /media/video1 -> /media/video2
+    if let Some(pos) = p_lower.find("/s0/") {
+        return Some(format!(
+            "{authority}{}/s1/{}{query}",
+            &path[..pos],
+            &path[pos + 4..]
+        ));
+    }
+    if p_lower.ends_with("/media/video1") {
+        return Some(format!(
+            "{authority}{}2{query}",
+            &path[..path.len() - 1]
+        ));
+    }
+
+    // 5. TP-Link Tapo / VIGI: /stream1 -> /stream2
+    if p_lower.ends_with("/stream1") {
+        return Some(format!(
+            "{authority}{}2{query}",
+            &path[..path.len() - 1]
+        ));
+    }
+
+    // 6. Reolink: /h264Preview_01_main -> /h264Preview_01_sub
+    if p_lower.ends_with("_main") {
+        return Some(format!(
+            "{authority}{}_sub{query}",
+            &path[..path.len() - "_main".len()]
+        ));
+    }
+
+    // 7. Generic /live/ch0 -> /live/ch1, /ch0_0.264 -> /ch0_1.264, /live/main -> /live/sub
+    if p_lower.ends_with("/live/ch0") {
+        return Some(format!(
+            "{authority}{}1{query}",
+            &path[..path.len() - 1]
+        ));
+    }
+    if let Some(pos) = p_lower.find("_0.26") {
+        return Some(format!(
+            "{authority}{}_1.26{}{query}",
+            &path[..pos],
+            &path[pos + 5..]
+        ));
+    }
+    if p_lower.ends_with("/main") {
+        return Some(format!(
+            "{authority}{}/sub{query}",
+            &path[..path.len() - "/main".len()]
+        ));
+    }
+
+    None
 }
 
 fn insert_rtsp_header(headers: &mut HashMap<String, String>, k: &str, v: &str) {
@@ -1483,7 +1776,8 @@ mod tests {
         let stream = TcpStream::connect(addr).expect("connect loopback");
         let _server = listener.accept().expect("accept loopback");
         RtspClient {
-            stream,
+            stream: RtspSocket::new(stream),
+            rtp_pkt_buf: Vec::with_capacity(2048),
             cseq: 0,
             session_id: String::new(),
             control_base: String::new(),
@@ -1615,5 +1909,92 @@ mod tests {
         let recovered = client.process_rtp_packet(&clean_idr).expect("expected HEVC recovery IDR");
         assert!(recovered.is_keyframe);
         assert!(!client.awaiting_idr_after_loss);
+    }
+
+    #[test]
+    fn test_suggest_sub_stream_url_across_vendors() {
+        assert_eq!(
+            suggest_sub_stream_url("rtsp://192.168.1.64:554/Streaming/Channels/101"),
+            Some("rtsp://192.168.1.64:554/Streaming/Channels/102".to_string())
+        );
+        assert_eq!(
+            suggest_sub_stream_url("rtsp://192.168.1.64:554/Streaming/Channels/1601?transportmode=unicast"),
+            Some("rtsp://192.168.1.64:554/Streaming/Channels/1602?transportmode=unicast".to_string())
+        );
+        assert_eq!(
+            suggest_sub_stream_url("rtsp://192.168.1.108:554/cam/realmonitor?channel=1&subtype=0"),
+            Some("rtsp://192.168.1.108:554/cam/realmonitor?channel=1&subtype=1".to_string())
+        );
+        assert_eq!(
+            suggest_sub_stream_url("rtsp://192.168.1.50:554/chID=1&streamType=main"),
+            Some("rtsp://192.168.1.50:554/chID=1&streamType=sub".to_string())
+        );
+        assert_eq!(
+            suggest_sub_stream_url("rtsp://192.168.1.70:554/unicast/c1/s0/live"),
+            Some("rtsp://192.168.1.70:554/unicast/c1/s1/live".to_string())
+        );
+        assert_eq!(
+            suggest_sub_stream_url("rtsp://192.168.1.80:554/stream1"),
+            Some("rtsp://192.168.1.80:554/stream2".to_string())
+        );
+        // Already sub-stream -> None
+        assert_eq!(
+            suggest_sub_stream_url("rtsp://192.168.1.64:554/Streaming/Channels/102"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_buffered_rtsp_socket_preserves_trailing_interleaved_rtp() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_tcp = TcpStream::connect(addr).unwrap();
+        let (mut server_tcp, _) = listener.accept().unwrap();
+
+        // Server sends PLAY 200 OK immediately followed by an interleaved RTP IDR packet in 1 write!
+        let rtp = make_rtp_packet(1, 9000, true, &[0x65, 0x80, 0xAA, 0xBB]);
+        let mut wire = Vec::new();
+        wire.extend_from_slice(b"RTSP/1.0 200 OK\r\nCSeq: 3\r\nSession: 12345\r\n\r\n");
+        wire.push(0x24); // '$'
+        wire.push(0x00); // channel 0
+        wire.extend_from_slice(&(rtp.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&rtp);
+        server_tcp.write_all(&wire).unwrap();
+
+        let mut client = RtspClient {
+            stream: RtspSocket::new(client_tcp),
+            rtp_pkt_buf: Vec::with_capacity(2048),
+            cseq: 3,
+            session_id: "12345".to_string(),
+            control_base: "rtsp://127.0.0.1/live".to_string(),
+            auth: AuthState::None,
+            last_keepalive: Instant::now(),
+            codec: VideoCodec::H264,
+            vps: None,
+            sps: None,
+            pps: None,
+            video_pt: Some(96),
+            current_au: Vec::with_capacity(4096),
+            current_au_ts: None,
+            current_au_raw_bytes: 0,
+            current_au_has_idr: false,
+            current_au_has_vps: false,
+            current_au_has_sps: false,
+            current_au_has_pps: false,
+            fu_buf: Vec::with_capacity(4096),
+            fu_active: false,
+            sent_first_param_sets: false,
+            drop_all_non_ref: false,
+            last_rtp_seq: None,
+            awaiting_idr_after_loss: false,
+            rtp_seq_gaps: 0,
+            pending_frames: VecDeque::new(),
+        };
+
+        let resp = read_rtsp_response(&mut client.stream).unwrap();
+        assert_eq!(resp.status_code, 200);
+        let frame = client.read_next_frame().unwrap().expect("RTP frame in same TCP chunk");
+        assert!(frame.is_keyframe);
+        assert_eq!(frame.rtp_timestamp, 9000);
     }
 }

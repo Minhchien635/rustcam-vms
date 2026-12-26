@@ -1,9 +1,8 @@
+use crate::http_keepalive::send_http_keepalive;
 use base64::Engine;
 use roxmltree::{Document, Node};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 const EMPTY_REQUEST_XML: &str = r#"<?xml version="1.0" encoding="utf-8" ?><request version="1.0" systemType="NVMS-9000" clientType="WEB"/>"#;
@@ -255,24 +254,12 @@ impl NvmsClient {
         })
     }
 
-    /// Sends an HTTP/1.1 POST using exact Title-Case headers.
+    /// Sends an HTTP/1.1 POST using exact Title-Case headers with Keep-Alive reuse.
     /// Older TVT NVMS-9000 firmware (2016) does case-sensitive header matching
     /// and closes the TCP connection if headers like `Content-Length` or `Authorization`
     /// are lowercased (which hyper/reqwest do unconditionally on the wire).
     pub fn post_xml(&self, action: &str, body: &str) -> Result<String, String> {
         let addr_str = format!("{}:{}", self.host, self.http_port);
-        let sock_addr = addr_str
-            .to_socket_addrs()
-            .map_err(|e| format!("Không phân giải được địa chỉ {addr_str}: {e}"))?
-            .next()
-            .ok_or_else(|| format!("Không tìm thấy IP cho {addr_str}"))?;
-
-        let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(4))
-            .map_err(|e| format!("Lỗi kết nối tới http://{addr_str}/{action}: {e}"))?;
-        let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(6)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
         let body_bytes = body.as_bytes();
         let req = format!(
             "POST /{action} HTTP/1.1\r\n\
@@ -281,49 +268,25 @@ impl NvmsClient {
              Content-Type: text/xml; charset=utf-8\r\n\
              Content-Length: {}\r\n\
              User-Agent: RustCamVMS/1.0\r\n\
-             Connection: close\r\n\r\n",
+             Connection: keep-alive\r\n\r\n",
             self.auth_header,
             body_bytes.len()
         );
-        stream
-            .write_all(req.as_bytes())
-            .and_then(|_| stream.write_all(body_bytes))
-            .and_then(|_| stream.flush())
-            .map_err(|e| format!("Lỗi gửi yêu cầu /{action}: {e}"))?;
-
-        let mut raw_resp = Vec::with_capacity(4096);
-        stream
-            .read_to_end(&mut raw_resp)
-            .map_err(|e| format!("Lỗi đọc phản hồi từ /{action}: {e}"))?;
-
-        let header_end = raw_resp
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| format!("Phản hồi HTTP không hợp lệ từ /{action} ({} bytes)", raw_resp.len()))?;
-
-        let header_str = String::from_utf8_lossy(&raw_resp[..header_end]);
+        let path_label = format!("/{action}");
+        let (status_code, header_str, decoded_body) = send_http_keepalive(
+            &self.host,
+            self.http_port,
+            &req,
+            body_bytes,
+            Duration::from_secs(6),
+            &path_label,
+        )?;
         let status_line = header_str.lines().next().unwrap_or("");
-        let status_code = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .unwrap_or(0);
-
         if !(200..300).contains(&status_code) {
-            return Err(format!("API /{action} trả về HTTP {status_code} ({status_line})"));
+            return Err(format!(
+                "API /{action} trả về HTTP {status_code} ({status_line})"
+            ));
         }
-
-        let body_raw = &raw_resp[header_end + 4..];
-        let is_chunked = header_str.lines().any(|l| {
-            let lower = l.to_lowercase();
-            lower.starts_with("transfer-encoding:") && lower.contains("chunked")
-        });
-
-        let decoded_body = if is_chunked {
-            decode_chunked(body_raw)
-        } else {
-            body_raw.to_vec()
-        };
 
         Ok(String::from_utf8_lossy(&decoded_body).into_owned())
     }
@@ -819,31 +782,6 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-fn decode_chunked(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len());
-    let mut pos = 0;
-    while pos < data.len() {
-        let Some(crlf) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_str = String::from_utf8_lossy(&data[pos..pos + crlf]);
-        let size_hex = size_str.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        if chunk_len == 0 {
-            break;
-        }
-        pos += crlf + 2;
-        if pos + chunk_len > data.len() {
-            break;
-        }
-        out.extend_from_slice(&data[pos..pos + chunk_len]);
-        pos += chunk_len + 2;
-    }
-    out
 }
 
 fn cdata_safe(s: &str) -> String {

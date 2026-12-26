@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB,
     CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_QUALITY, DIB_RGB_COLORS,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, HALFTONE, HBRUSH, HDC, HFONT, MONITORINFO,
+    FF_DONTCARE, FW_BOLD, FW_NORMAL, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO,
     MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
@@ -292,6 +292,7 @@ struct UnifiedCameraItem {
     sub_label: String,
     rtsp_main_url: String,
     rtsp_sub_url: String,
+    sub_is_auto_derived: bool,
     username: String,
     password: String,
     online: bool,
@@ -308,12 +309,33 @@ struct MediaEntry {
     is_video: bool,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct TilePaintMeta {
+    cell_rect: (i32, i32, i32, i32),
+    has_worker: bool,
+    has_frame: bool,
+    frame_seq: u64,
+    is_selected: bool,
+    is_motion: bool,
+    is_rec: bool,
+    is_main: bool,
+    codec: camera_app::rtsp::VideoCodec,
+    fps_tenths: u32,
+    kbps: u32,
+    fw: u32,
+    fh: u32,
+    status_text: String,
+    toast_msg: Option<String>,
+    cam_name: String,
+}
+
 struct GridSlot {
     worker: Option<StreamWorkerHandle>,
     cam_item: Option<UnifiedCameraItem>,
     override_main: Option<bool>,
     cached_frame: Option<Arc<DecodedFrame>>,
     cached_seq: u64,
+    painted_meta: Option<TilePaintMeta>,
 }
 
 impl GridSlot {
@@ -324,6 +346,7 @@ impl GridSlot {
             override_main: None,
             cached_frame: None,
             cached_seq: 0,
+            painted_meta: None,
         }
     }
 
@@ -335,6 +358,7 @@ impl GridSlot {
         self.override_main = None;
         self.cached_frame = None;
         self.cached_seq = 0;
+        self.painted_meta = None;
     }
 
     fn pause_worker(&mut self) {
@@ -343,6 +367,7 @@ impl GridSlot {
         }
         self.cached_frame = None;
         self.cached_seq = 0;
+        self.painted_meta = None;
     }
 
     fn stop_and_join(&mut self) {
@@ -351,6 +376,7 @@ impl GridSlot {
         }
         self.cam_item = None;
         self.cached_frame = None;
+        self.painted_meta = None;
     }
 
     fn is_recording(&self) -> bool {
@@ -553,8 +579,182 @@ struct ThemeHandles {
 
 static THEME: OnceLock<ThemeHandles> = OnceLock::new();
 
+struct CanvasBackbuffer {
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    old_bmp: HGDIOBJ,
+    w: i32,
+    h: i32,
+    has_valid_image: bool,
+}
+
+impl CanvasBackbuffer {
+    const fn new() -> Self {
+        Self {
+            mem_dc: HDC(0),
+            mem_bmp: HBITMAP(0),
+            old_bmp: HGDIOBJ(0),
+            w: 0,
+            h: 0,
+            has_valid_image: false,
+        }
+    }
+
+    unsafe fn release(&mut self) {
+        if self.mem_dc.0 != 0 {
+            if self.old_bmp.0 != 0 {
+                SelectObject(self.mem_dc, self.old_bmp);
+                self.old_bmp = HGDIOBJ(0);
+            }
+            if self.mem_bmp.0 != 0 {
+                let _ = DeleteObject(self.mem_bmp);
+                self.mem_bmp = HBITMAP(0);
+            }
+            let _ = DeleteDC(self.mem_dc);
+            self.mem_dc = HDC(0);
+        }
+        self.w = 0;
+        self.h = 0;
+        self.has_valid_image = false;
+    }
+
+    /// Returns `(mem_dc, valid, recreated)`. Recreates the DDB only when `(w, h)` changes.
+    unsafe fn ensure(&mut self, hdc: HDC, w: i32, h: i32) -> (HDC, bool, bool) {
+        if self.mem_dc.0 != 0 && self.mem_bmp.0 != 0 && self.w == w && self.h == h {
+            return (self.mem_dc, true, false);
+        }
+        self.release();
+        let mem_dc = CreateCompatibleDC(hdc);
+        if mem_dc.0 == 0 {
+            return (HDC(0), false, true);
+        }
+        let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
+        if mem_bmp.0 == 0 {
+            let _ = DeleteDC(mem_dc);
+            return (HDC(0), false, true);
+        }
+        let old_bmp = SelectObject(mem_dc, mem_bmp);
+        SetBkMode(mem_dc, TRANSPARENT);
+        self.mem_dc = mem_dc;
+        self.mem_bmp = mem_bmp;
+        self.old_bmp = old_bmp;
+        self.w = w;
+        self.h = h;
+        self.has_valid_image = false;
+        (mem_dc, true, true)
+    }
+}
+
+struct PaintBrushes {
+    initialized: bool,
+    grid_bg: HBRUSH,
+    tile_bg: HBRUSH,
+    panel_bg: HBRUSH,
+    hud_bg: HBRUSH,
+    border: HBRUSH,
+    sel_cyan: HBRUSH,
+    motion_amber: HBRUSH,
+    tl_track: HBRUSH,
+    tl_seg: HBRUSH,
+    tl_tick: HBRUSH,
+    cursor_red: HBRUSH,
+}
+
+impl PaintBrushes {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            grid_bg: HBRUSH(0),
+            tile_bg: HBRUSH(0),
+            panel_bg: HBRUSH(0),
+            hud_bg: HBRUSH(0),
+            border: HBRUSH(0),
+            sel_cyan: HBRUSH(0),
+            motion_amber: HBRUSH(0),
+            tl_track: HBRUSH(0),
+            tl_seg: HBRUSH(0),
+            tl_tick: HBRUSH(0),
+            cursor_red: HBRUSH(0),
+        }
+    }
+
+    unsafe fn ensure(&mut self) {
+        if self.initialized {
+            return;
+        }
+        self.grid_bg = CreateSolidBrush(rgb(2, 6, 23));
+        self.tile_bg = CreateSolidBrush(COL_BG_TILE);
+        self.panel_bg = CreateSolidBrush(COL_BG_PANEL);
+        self.hud_bg = CreateSolidBrush(rgb(15, 23, 42));
+        self.border = CreateSolidBrush(COL_BORDER);
+        self.sel_cyan = CreateSolidBrush(COL_CYAN);
+        self.motion_amber = CreateSolidBrush(COL_AMBER);
+        self.tl_track = CreateSolidBrush(rgb(30, 41, 59));
+        self.tl_seg = CreateSolidBrush(rgb(16, 185, 129));
+        self.tl_tick = CreateSolidBrush(rgb(100, 116, 139));
+        self.cursor_red = CreateSolidBrush(COL_RED);
+        self.initialized = true;
+    }
+
+    unsafe fn release(&mut self) {
+        if !self.initialized {
+            return;
+        }
+        for br in [
+            &mut self.grid_bg,
+            &mut self.tile_bg,
+            &mut self.panel_bg,
+            &mut self.hud_bg,
+            &mut self.border,
+            &mut self.sel_cyan,
+            &mut self.motion_amber,
+            &mut self.tl_track,
+            &mut self.tl_seg,
+            &mut self.tl_tick,
+            &mut self.cursor_red,
+        ] {
+            if br.0 != 0 {
+                let _ = DeleteObject(*br);
+                *br = HBRUSH(0);
+            }
+        }
+        self.initialized = false;
+    }
+}
+
+struct GdiPaintCache {
+    brushes: PaintBrushes,
+    grid_bb: CanvasBackbuffer,
+    preview_bb: CanvasBackbuffer,
+    pb_video_bb: CanvasBackbuffer,
+    pb_timeline_bb: CanvasBackbuffer,
+    last_grid_layout_key: (usize, usize, Option<usize>, bool, bool),
+}
+
+impl GdiPaintCache {
+    const fn new() -> Self {
+        Self {
+            brushes: PaintBrushes::new(),
+            grid_bb: CanvasBackbuffer::new(),
+            preview_bb: CanvasBackbuffer::new(),
+            pb_video_bb: CanvasBackbuffer::new(),
+            pb_timeline_bb: CanvasBackbuffer::new(),
+            last_grid_layout_key: (0, 0, None, false, false),
+        }
+    }
+
+    unsafe fn release_all(&mut self) {
+        self.grid_bb.release();
+        self.preview_bb.release();
+        self.pb_video_bb.release();
+        self.pb_timeline_bb.release();
+        self.brushes.release();
+    }
+}
+
 thread_local! {
     static APP: RefCell<Option<AppState>> = RefCell::new(None);
+    static GDI_CACHE: RefCell<GdiPaintCache> = const { RefCell::new(GdiPaintCache::new()) };
 }
 
 fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
@@ -2043,6 +2243,7 @@ impl AppState {
                         sub_label,
                         rtsp_main_url: ch.rtsp_main_url.clone(),
                         rtsp_sub_url: ch.rtsp_sub_url.clone(),
+                        sub_is_auto_derived: false,
                         username: dev.username.clone(),
                         password: dev.password.clone(),
                         online: ch.online,
@@ -2053,10 +2254,13 @@ impl AppState {
             }
         }
         for cam in &self.config.custom_cameras {
-            let sub = if cam.rtsp_sub_url.trim().is_empty() {
-                cam.rtsp_main_url.clone()
+            let (sub, sub_is_auto_derived) = if cam.rtsp_sub_url.trim().is_empty() {
+                match camera_app::rtsp::suggest_sub_stream_url(&cam.rtsp_main_url) {
+                    Some(derived) => (derived, true),
+                    None => (cam.rtsp_main_url.clone(), false),
+                }
             } else {
-                cam.rtsp_sub_url.clone()
+                (cam.rtsp_sub_url.clone(), false)
             };
             items.push(UnifiedCameraItem {
                 key: format!("custom:{}", cam.id),
@@ -2070,6 +2274,7 @@ impl AppState {
                 },
                 rtsp_main_url: cam.rtsp_main_url.clone(),
                 rtsp_sub_url: sub,
+                sub_is_auto_derived,
                 username: cam.username.clone(),
                 password: cam.password.clone(),
                 online: true,
@@ -2398,6 +2603,11 @@ impl AppState {
         } else {
             cam.rtsp_sub_url.clone()
         };
+        let fallback_url = if !use_main && cam.sub_is_auto_derived {
+            Some(cam.rtsp_main_url.clone())
+        } else {
+            None
+        };
 
         let prev_same_cam_frame = if self.slots[slot_idx]
             .cam_item
@@ -2410,10 +2620,11 @@ impl AppState {
             None
         };
         self.slots[slot_idx].clear();
-        let worker = StreamWorkerHandle::start(
+        let worker = StreamWorkerHandle::start_with_fallback(
             cam.key.clone(),
             cam.name.clone(),
             url,
+            fallback_url,
             if cam.username.is_empty() {
                 None
             } else {
@@ -2560,6 +2771,66 @@ impl AppState {
             self.set_status(&format!(
                 "Tự động giới hạn tối đa {cap} kênh đồng thời trên {dev_name} để giữ đầu ghi ổn định."
             ));
+        }
+    }
+
+    unsafe fn invalidate_dirty_grid_tiles(&self) {
+        let mut rc = RECT::default();
+        let _ = GetClientRect(self.controls.grid_canvas, &mut rc);
+        let w = (rc.right - rc.left).max(1);
+        let h = (rc.bottom - rc.top).max(1);
+        let (rows, cols) = if self.maximized_slot.is_some() {
+            (1, 1)
+        } else {
+            self.grid_layout.dims()
+        };
+        let dense = rows * cols > 16;
+        let gap = if dense { 2i32 } else { 4i32 };
+        let cell_w = ((w - gap * (cols as i32 - 1)) / cols as i32).max(20);
+        let cell_h = ((h - gap * (rows as i32 - 1)) / rows as i32).max(20);
+
+        let mut any_dirty = false;
+        for r in 0..rows {
+            for c in 0..cols {
+                let slot_idx = self.maximized_slot.unwrap_or(r * cols + c);
+                let slot = &self.slots[slot_idx];
+                let is_dirty = match (&slot.worker, &slot.painted_meta) {
+                    (_, None) => true,
+                    (Some(worker), Some(meta)) => match worker.shared.try_lock() {
+                        Ok(sh) => {
+                            let toast_active = sh
+                                .last_message
+                                .as_ref()
+                                .map(|(_, ts)| ts.elapsed() < Duration::from_secs(4))
+                                .unwrap_or(false);
+                            let fps_tenths = (sh.metrics.fps * 10.0) as u32;
+                            sh.frame_seq != slot.cached_seq
+                                || toast_active
+                                || meta.toast_msg.is_some() != toast_active
+                                || meta.is_rec != sh.is_recording
+                                || meta.fps_tenths != fps_tenths
+                                || meta.kbps != sh.metrics.bitrate_kbps
+                        }
+                        Err(_) => true,
+                    },
+                    (None, Some(meta)) => meta.has_worker,
+                };
+                if is_dirty {
+                    let x = c as i32 * (cell_w + gap);
+                    let y = r as i32 * (cell_h + gap);
+                    let cell_rect = RECT {
+                        left: x,
+                        top: y,
+                        right: x + cell_w,
+                        bottom: y + cell_h,
+                    };
+                    let _ = InvalidateRect(self.controls.grid_canvas, Some(&cell_rect), false);
+                    any_dirty = true;
+                }
+            }
+        }
+        if !any_dirty {
+            let _ = InvalidateRect(self.controls.grid_canvas, None, false);
         }
     }
 
@@ -3220,89 +3491,86 @@ unsafe extern "system" fn grid_wnd_proc(
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
 
-            let mem_dc = CreateCompatibleDC(hdc);
-            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_bmp = SelectObject(mem_dc, mem_bmp);
-
-            let bg_brush = CreateSolidBrush(rgb(2, 6, 23));
-            let tile_brush = CreateSolidBrush(COL_BG_TILE);
-            let hud_brush = CreateSolidBrush(rgb(15, 23, 42));
-            let border_br = CreateSolidBrush(COL_BORDER);
-            let sel_br = CreateSolidBrush(COL_CYAN);
-            let motion_br = CreateSolidBrush(COL_AMBER);
-
-            FillRect(mem_dc, &rc, bg_brush);
-            SetBkMode(mem_dc, TRANSPARENT);
-
-            let painted = with_app(|app| {
-                let (rows, cols) = if app.maximized_slot.is_some() {
-                    (1, 1)
-                } else {
-                    app.grid_layout.dims()
+            let mut needs_retry = false;
+            GDI_CACHE.with(|cache_cell| {
+                let Ok(mut cache) = cache_cell.try_borrow_mut() else {
+                    needs_retry = true;
+                    return;
                 };
-                let dense = rows * cols > 16;
-                let fast_scale = app.low_cpu.load(Ordering::Relaxed) || (rows * cols >= 4);
-                let old_font = SelectObject(mem_dc, app.font_small);
-                let gap = if dense { 2i32 } else { 4i32 };
-                let hud_h = if dense { 18i32 } else { 22i32 };
-                let cell_w = ((w - gap * (cols as i32 - 1)) / cols as i32).max(20);
-                let cell_h = ((h - gap * (rows as i32 - 1)) / rows as i32).max(20);
+                let GdiPaintCache {
+                    ref mut brushes,
+                    ref mut grid_bb,
+                    ref mut last_grid_layout_key,
+                    ..
+                } = *cache;
+                brushes.ensure();
+                let (mem_dc, bmp_ok, recreated) = grid_bb.ensure(hdc, w, h);
+                if !bmp_ok {
+                    return;
+                }
 
-                for r in 0..rows {
-                    for c in 0..cols {
-                        let slot_idx = app.maximized_slot.unwrap_or(r * cols + c);
-                        let x = c as i32 * (cell_w + gap);
-                        let y = r as i32 * (cell_h + gap);
-                        let cell_rect = RECT {
-                            left: x,
-                            top: y,
-                            right: x + cell_w,
-                            bottom: y + cell_h,
-                        };
-                        FillRect(mem_dc, &cell_rect, tile_brush);
+                let painted = with_app(|app| {
+                    let (rows, cols) = if app.maximized_slot.is_some() {
+                        (1, 1)
+                    } else {
+                        app.grid_layout.dims()
+                    };
+                    let show_fs_hint = app.is_fullscreen
+                        && app
+                            .fullscreen_entered_at
+                            .map(|t| t.elapsed() < Duration::from_secs(4))
+                            .unwrap_or(false);
+                    let layout_key = (
+                        rows,
+                        cols,
+                        app.maximized_slot,
+                        app.is_fullscreen,
+                        show_fs_hint,
+                    );
+                    let force_full =
+                        recreated || *last_grid_layout_key != layout_key || show_fs_hint;
+                    *last_grid_layout_key = layout_key;
 
-                        let is_selected = app.selected_slot == slot_idx;
-                        let mut is_motion = false;
-                        let slot = &mut app.slots[slot_idx];
+                    if force_full {
+                        FillRect(mem_dc, &rc, brushes.grid_bg);
+                    }
+                    SetBkMode(mem_dc, TRANSPARENT);
 
-                        if let Some(ref worker) = slot.worker {
-                            let mut status = StreamStatus::Stopped;
-                            let mut codec = camera_app::rtsp::VideoCodec::H264;
-                            let mut fps = 0.0f32;
-                            let mut kbps = 0u32;
-                            let mut fw = 0u32;
-                            let mut fh = 0u32;
-                            let mut is_rec = false;
-                            let mut toast_msg: Option<String> = None;
+                    let dense = rows * cols > 16;
+                    let fast_scale = app.low_cpu.load(Ordering::Relaxed) || (rows * cols >= 4);
+                    let old_font = SelectObject(mem_dc, app.font_small);
+                    let gap = if dense { 2i32 } else { 4i32 };
+                    let hud_h = if dense { 18i32 } else { 22i32 };
+                    let cell_w = ((w - gap * (cols as i32 - 1)) / cols as i32).max(20);
+                    let cell_h = ((h - gap * (rows as i32 - 1)) / rows as i32).max(20);
 
-                            if let Ok(shared) = worker.shared.lock() {
-                                status = shared.status.clone();
-                                codec = shared.codec;
-                                fps = shared.metrics.fps;
-                                kbps = shared.metrics.bitrate_kbps;
-                                fw = shared.metrics.width;
-                                fh = shared.metrics.height;
-                                is_rec = shared.is_recording;
-                                if let Some((ref m, ts)) = shared.last_message {
-                                    if ts.elapsed() < Duration::from_secs(4) {
-                                        toast_msg = Some(m.clone());
-                                    }
-                                }
-                                if shared.frame_seq != slot.cached_seq {
-                                    if let Some(ref f) = shared.latest_frame {
-                                        slot.cached_frame = Some(Arc::clone(f));
-                                        slot.cached_seq = shared.frame_seq;
-                                    }
-                                }
-                            }
+                    for r in 0..rows {
+                        for c in 0..cols {
+                            let slot_idx = app.maximized_slot.unwrap_or(r * cols + c);
+                            let x = c as i32 * (cell_w + gap);
+                            let y = r as i32 * (cell_h + gap);
+                            let cell_rect = RECT {
+                                left: x,
+                                top: y,
+                                right: x + cell_w,
+                                bottom: y + cell_h,
+                            };
+                            let cell_tuple = (
+                                cell_rect.left,
+                                cell_rect.top,
+                                cell_rect.right,
+                                cell_rect.bottom,
+                            );
+
+                            let is_selected = app.selected_slot == slot_idx;
+                            let mut is_motion = false;
+                            let slot = &mut app.slots[slot_idx];
 
                             if let Some(ref cam) = slot.cam_item {
                                 if let Some(ds) = app.device_states.get(&cam.device_id) {
-                                    if let Some(ch) = ds
-                                        .channels
-                                        .iter()
-                                        .find(|ch| format!("{}:{}", cam.device_id, ch.guid) == cam.key)
-                                    {
+                                    if let Some(ch) = ds.channels.iter().find(|ch| {
+                                        format!("{}:{}", cam.device_id, ch.guid) == cam.key
+                                    }) {
                                         if ch.motion_status == MotionStatus::Alarming {
                                             is_motion = true;
                                         }
@@ -3317,192 +3585,308 @@ unsafe extern "system" fn grid_wnd_proc(
                                 bottom: cell_rect.bottom - 2,
                             };
 
-                            if let Some(ref frame) = slot.cached_frame {
-                                blit_bgra_aspect(mem_dc, frame, video_rect, fast_scale);
-                            } else {
-                                let txt = match &status {
-                                    StreamStatus::Connecting => format!("Đang kết nối {}...", worker.cam_name),
-                                    StreamStatus::Reconnecting => format!("Đang kết nối lại {}...", worker.cam_name),
-                                    StreamStatus::Error(e) => format!("Lỗi: {e}"),
-                                    StreamStatus::Streaming => "Đang chờ hình...".to_string(),
-                                    StreamStatus::Stopped => "Đã dừng".to_string(),
+                            if let Some(ref worker) = slot.worker {
+                                // Feed current tile display dimensions to decoder for adaptive 1/2 or 1/4 NV12 downscaling
+                                if rows == 1 && cols == 1 {
+                                    worker.set_target_view_size(0, 0);
+                                } else {
+                                    worker.set_target_view_size(
+                                        (video_rect.right - video_rect.left).max(1) as u32,
+                                        (video_rect.bottom - video_rect.top).max(1) as u32,
+                                    );
+                                }
+
+                                let mut status = StreamStatus::Stopped;
+                                let mut codec = camera_app::rtsp::VideoCodec::H264;
+                                let mut fps = 0.0f32;
+                                let mut kbps = 0u32;
+                                let mut fw = 0u32;
+                                let mut fh = 0u32;
+                                let mut is_rec = false;
+                                let mut toast_msg: Option<String> = None;
+
+                                if let Ok(shared) = worker.shared.lock() {
+                                    status = shared.status.clone();
+                                    codec = shared.codec;
+                                    fps = shared.metrics.fps;
+                                    kbps = shared.metrics.bitrate_kbps;
+                                    fw = shared.metrics.width;
+                                    fh = shared.metrics.height;
+                                    is_rec = shared.is_recording;
+                                    if let Some((ref m, ts)) = shared.last_message {
+                                        if ts.elapsed() < Duration::from_secs(4) {
+                                            toast_msg = Some(m.clone());
+                                        }
+                                    }
+                                    if shared.frame_seq != slot.cached_seq {
+                                        if let Some(ref f) = shared.latest_frame {
+                                            slot.cached_frame = Some(Arc::clone(f));
+                                            slot.cached_seq = shared.frame_seq;
+                                        }
+                                    }
+                                }
+
+                                let status_text = if slot.cached_frame.is_some() {
+                                    String::new()
+                                } else {
+                                    match &status {
+                                        StreamStatus::Connecting => {
+                                            format!("Đang kết nối {}...", worker.cam_name)
+                                        }
+                                        StreamStatus::Reconnecting => {
+                                            format!("Đang kết nối lại {}...", worker.cam_name)
+                                        }
+                                        StreamStatus::Error(e) => format!("Lỗi: {e}"),
+                                        StreamStatus::Streaming => "Đang chờ hình...".to_string(),
+                                        StreamStatus::Stopped => "Đã dừng".to_string(),
+                                    }
+                                };
+
+                                let cur_meta = TilePaintMeta {
+                                    cell_rect: cell_tuple,
+                                    has_worker: true,
+                                    has_frame: slot.cached_frame.is_some(),
+                                    frame_seq: slot.cached_seq,
+                                    is_selected,
+                                    is_motion,
+                                    is_rec,
+                                    is_main: worker.is_main_stream,
+                                    codec,
+                                    fps_tenths: (fps * 10.0) as u32,
+                                    kbps,
+                                    fw,
+                                    fh,
+                                    status_text: status_text.clone(),
+                                    toast_msg: toast_msg.clone(),
+                                    cam_name: worker.cam_name.clone(),
+                                };
+
+                                if !force_full && slot.painted_meta.as_ref() == Some(&cur_meta) {
+                                    continue;
+                                }
+
+                                FillRect(mem_dc, &cell_rect, brushes.tile_bg);
+
+                                if let Some(ref frame) = slot.cached_frame {
+                                    blit_bgra_aspect(mem_dc, frame, video_rect, fast_scale);
+                                } else {
+                                    SetTextColor(
+                                        mem_dc,
+                                        if matches!(status, StreamStatus::Error(_)) {
+                                            COL_RED
+                                        } else {
+                                            COL_TEXT_MUTED
+                                        },
+                                    );
+                                    let mut tw = wide(&status_text);
+                                    let mut tr = video_rect;
+                                    DrawTextW(
+                                        mem_dc,
+                                        &mut tw,
+                                        &mut tr,
+                                        DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
+                                    );
+                                }
+
+                                // Top HUD bar
+                                let hud_rect = RECT {
+                                    left: cell_rect.left + 1,
+                                    top: cell_rect.top + 1,
+                                    right: cell_rect.right - 1,
+                                    bottom: cell_rect.top + hud_h,
+                                };
+                                FillRect(mem_dc, &hud_rect, brushes.hud_bg);
+                                let base_tag = if worker.is_main_stream { "HD" } else { "SD" };
+                                let tag = if codec == camera_app::rtsp::VideoCodec::H265 {
+                                    if dense {
+                                        format!("{base_tag}/265")
+                                    } else {
+                                        format!("{base_tag} • H.265")
+                                    }
+                                } else {
+                                    base_tag.to_string()
+                                };
+                                let hud_text = if fw > 0 {
+                                    if dense {
+                                        format!(
+                                            " {} [{}] {:.0}fps{}",
+                                            worker.cam_name,
+                                            tag,
+                                            fps,
+                                            if is_rec { " ●REC" } else { "" }
+                                        )
+                                    } else {
+                                        format!(
+                                            " {}  [{}]  {}×{}  {:.1}fps  {}kbps{}",
+                                            worker.cam_name,
+                                            tag,
+                                            fw,
+                                            fh,
+                                            fps,
+                                            kbps,
+                                            if is_rec { "  ●REC" } else { "" }
+                                        )
+                                    }
+                                } else {
+                                    format!(" {} [{}]", worker.cam_name, tag)
                                 };
                                 SetTextColor(
                                     mem_dc,
-                                    if matches!(status, StreamStatus::Error(_)) {
+                                    if is_rec {
                                         COL_RED
+                                    } else if is_motion {
+                                        COL_AMBER
                                     } else {
-                                        COL_TEXT_MUTED
+                                        COL_TEXT_LIGHT
                                     },
                                 );
-                                let mut tw = wide(&txt);
-                                let mut tr = video_rect;
+                                let mut hw = wide(&hud_text);
+                                let mut hr = hud_rect;
+                                DrawTextW(
+                                    mem_dc,
+                                    &mut hw,
+                                    &mut hr,
+                                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                                );
+
+                                if let Some(m) = toast_msg {
+                                    let mr = RECT {
+                                        left: cell_rect.left + 6,
+                                        top: cell_rect.bottom - 24,
+                                        right: cell_rect.right - 6,
+                                        bottom: cell_rect.bottom - 4,
+                                    };
+                                    FillRect(mem_dc, &mr, brushes.hud_bg);
+                                    SetTextColor(mem_dc, COL_GREEN);
+                                    let mut mw = wide(&m);
+                                    let mut mrr = mr;
+                                    DrawTextW(
+                                        mem_dc,
+                                        &mut mw,
+                                        &mut mrr,
+                                        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                                    );
+                                }
+
+                                let pen_br = if is_selected {
+                                    brushes.sel_cyan
+                                } else if is_motion {
+                                    brushes.motion_amber
+                                } else {
+                                    brushes.border
+                                };
+                                FrameRect(mem_dc, &cell_rect, pen_br);
+                                if is_selected || is_motion {
+                                    let inner_b = RECT {
+                                        left: cell_rect.left + 1,
+                                        top: cell_rect.top + 1,
+                                        right: cell_rect.right - 1,
+                                        bottom: cell_rect.bottom - 1,
+                                    };
+                                    FrameRect(mem_dc, &inner_b, pen_br);
+                                }
+                                slot.painted_meta = Some(cur_meta);
+                            } else {
+                                let cur_meta = TilePaintMeta {
+                                    cell_rect: cell_tuple,
+                                    has_worker: false,
+                                    has_frame: false,
+                                    frame_seq: 0,
+                                    is_selected,
+                                    is_motion: false,
+                                    is_rec: false,
+                                    is_main: false,
+                                    codec: camera_app::rtsp::VideoCodec::H264,
+                                    fps_tenths: 0,
+                                    kbps: 0,
+                                    fw: 0,
+                                    fh: 0,
+                                    status_text: String::new(),
+                                    toast_msg: None,
+                                    cam_name: String::new(),
+                                };
+                                if !force_full && slot.painted_meta.as_ref() == Some(&cur_meta) {
+                                    continue;
+                                }
+
+                                FillRect(mem_dc, &cell_rect, brushes.tile_bg);
+                                SetTextColor(mem_dc, rgb(71, 85, 105));
+                                let mut tw =
+                                    wide(&format!("Ô {} — Chọn camera bên trái", slot_idx + 1));
+                                let mut tr = cell_rect;
                                 DrawTextW(
                                     mem_dc,
                                     &mut tw,
                                     &mut tr,
-                                    DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
+                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
                                 );
-                            }
 
-                            // Top HUD bar
-                            let hud_rect = RECT {
-                                left: cell_rect.left + 1,
-                                top: cell_rect.top + 1,
-                                right: cell_rect.right - 1,
-                                bottom: cell_rect.top + hud_h,
-                            };
-                            FillRect(mem_dc, &hud_rect, hud_brush);
-                            let base_tag = if worker.is_main_stream { "HD" } else { "SD" };
-                            let tag = if codec == camera_app::rtsp::VideoCodec::H265 {
-                                if dense {
-                                    format!("{base_tag}/265")
+                                let pen_br = if is_selected {
+                                    brushes.sel_cyan
                                 } else {
-                                    format!("{base_tag} • H.265")
-                                }
-                            } else {
-                                base_tag.to_string()
-                            };
-                            let hud_text = if fw > 0 {
-                                if dense {
-                                    format!(
-                                        " {} [{}] {:.0}fps{}",
-                                        worker.cam_name,
-                                        tag,
-                                        fps,
-                                        if is_rec { " ●REC" } else { "" }
-                                    )
-                                } else {
-                                    format!(
-                                        " {}  [{}]  {}×{}  {:.1}fps  {}kbps{}",
-                                        worker.cam_name,
-                                        tag,
-                                        fw,
-                                        fh,
-                                        fps,
-                                        kbps,
-                                        if is_rec { "  ●REC" } else { "" }
-                                    )
-                                }
-                            } else {
-                                format!(" {} [{}]", worker.cam_name, tag)
-                            };
-                            SetTextColor(
-                                mem_dc,
-                                if is_rec {
-                                    COL_RED
-                                } else if is_motion {
-                                    COL_AMBER
-                                } else {
-                                    COL_TEXT_LIGHT
-                                },
-                            );
-                            let mut hw = wide(&hud_text);
-                            let mut hr = hud_rect;
-                            DrawTextW(
-                                mem_dc,
-                                &mut hw,
-                                &mut hr,
-                                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                            );
-
-                            if let Some(m) = toast_msg {
-                                let mr = RECT {
-                                    left: cell_rect.left + 6,
-                                    top: cell_rect.bottom - 24,
-                                    right: cell_rect.right - 6,
-                                    bottom: cell_rect.bottom - 4,
+                                    brushes.border
                                 };
-                                FillRect(mem_dc, &mr, hud_brush);
-                                SetTextColor(mem_dc, COL_GREEN);
-                                let mut mw = wide(&m);
-                                let mut mrr = mr;
-                                DrawTextW(
-                                    mem_dc,
-                                    &mut mw,
-                                    &mut mrr,
-                                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                                );
+                                FrameRect(mem_dc, &cell_rect, pen_br);
+                                if is_selected {
+                                    let inner_b = RECT {
+                                        left: cell_rect.left + 1,
+                                        top: cell_rect.top + 1,
+                                        right: cell_rect.right - 1,
+                                        bottom: cell_rect.bottom - 1,
+                                    };
+                                    FrameRect(mem_dc, &inner_b, pen_br);
+                                }
+                                slot.painted_meta = Some(cur_meta);
                             }
-                        } else {
-                            SetTextColor(mem_dc, rgb(71, 85, 105));
-                            let mut tw = wide(&format!("Ô {} — Chọn camera bên trái", slot_idx + 1));
-                            let mut tr = cell_rect;
-                            DrawTextW(
-                                mem_dc,
-                                &mut tw,
-                                &mut tr,
-                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-                            );
                         }
+                    }
 
-                        // Tile border
-                        let pen_br = if is_selected {
-                            sel_br
-                        } else if is_motion {
-                            motion_br
-                        } else {
-                            border_br
+                    if show_fs_hint {
+                        let hint_w = 500.min(w - 24).max(200);
+                        let hx = (w - hint_w) / 2;
+                        let hr = RECT {
+                            left: hx,
+                            top: h - 42,
+                            right: hx + hint_w,
+                            bottom: h - 12,
                         };
-                        FrameRect(mem_dc, &cell_rect, pen_br);
-                        if is_selected || is_motion {
-                            let inner_b = RECT {
-                                left: cell_rect.left + 1,
-                                top: cell_rect.top + 1,
-                                right: cell_rect.right - 1,
-                                bottom: cell_rect.bottom - 1,
-                            };
-                            FrameRect(mem_dc, &inner_b, pen_br);
-                        }
+                        FillRect(mem_dc, &hr, brushes.hud_bg);
+                        FrameRect(mem_dc, &hr, brushes.border);
+                        SetTextColor(mem_dc, COL_TEXT_LIGHT);
+                        let mut hw = wide(
+                            "Nhấn F11 hoặc ESC để thoát toàn màn hình • Nhấp đúp ô để phóng to / thu nhỏ",
+                        );
+                        let mut hrr = hr;
+                        DrawTextW(
+                            mem_dc,
+                            &mut hw,
+                            &mut hrr,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                    }
+
+                    SelectObject(mem_dc, old_font);
+                })
+                .is_some();
+
+                if painted {
+                    grid_bb.has_valid_image = true;
+                } else {
+                    needs_retry = true;
+                }
+                if grid_bb.has_valid_image {
+                    let bx = ps.rcPaint.left.max(0);
+                    let by = ps.rcPaint.top.max(0);
+                    let bw = (ps.rcPaint.right.min(w) - bx).max(0);
+                    let bh = (ps.rcPaint.bottom.min(h) - by).max(0);
+                    if bw > 0 && bh > 0 {
+                        let _ = BitBlt(hdc, bx, by, bw, bh, mem_dc, bx, by, SRCCOPY);
                     }
                 }
+            });
 
-                if app.is_fullscreen {
-                    if let Some(entered) = app.fullscreen_entered_at {
-                        if entered.elapsed() < Duration::from_secs(4) {
-                            let hint_w = 500.min(w - 24).max(200);
-                            let hx = (w - hint_w) / 2;
-                            let hr = RECT {
-                                left: hx,
-                                top: h - 42,
-                                right: hx + hint_w,
-                                bottom: h - 12,
-                            };
-                            FillRect(mem_dc, &hr, hud_brush);
-                            FrameRect(mem_dc, &hr, border_br);
-                            SetTextColor(mem_dc, COL_TEXT_LIGHT);
-                            let mut hw = wide(
-                                "Nhấn F11 hoặc ESC để thoát toàn màn hình • Nhấp đúp ô để phóng to / thu nhỏ",
-                            );
-                            let mut hrr = hr;
-                            DrawTextW(
-                                mem_dc,
-                                &mut hw,
-                                &mut hrr,
-                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                            );
-                        }
-                    }
-                }
-
-                SelectObject(mem_dc, old_font);
-            })
-            .is_some();
-
-            if mem_bmp.0 != 0 && painted {
-                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            }
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(mem_bmp);
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteObject(bg_brush);
-            let _ = DeleteObject(tile_brush);
-            let _ = DeleteObject(hud_brush);
-            let _ = DeleteObject(border_br);
-            let _ = DeleteObject(sel_br);
-            let _ = DeleteObject(motion_br);
             let _ = EndPaint(hwnd, &ps);
-            if !painted {
+            if needs_retry {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -3527,45 +3911,65 @@ unsafe extern "system" fn preview_wnd_proc(
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
 
-            let mem_dc = CreateCompatibleDC(hdc);
-            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_bmp = SelectObject(mem_dc, mem_bmp);
-            let bg_brush = CreateSolidBrush(COL_BG_TILE);
-            let border_br = CreateSolidBrush(COL_BORDER);
-            FillRect(mem_dc, &rc, bg_brush);
-            FrameRect(mem_dc, &rc, border_br);
-            SetBkMode(mem_dc, TRANSPARENT);
-
-            let painted = with_app(|app| {
-                let inner = RECT {
-                    left: 4,
-                    top: 4,
-                    right: w - 4,
-                    bottom: h - 4,
+            let mut needs_retry = false;
+            GDI_CACHE.with(|cache_cell| {
+                let Ok(mut cache) = cache_cell.try_borrow_mut() else {
+                    needs_retry = true;
+                    return;
                 };
-                if let Some(ref f) = app.preview_frame {
-                    blit_bgra_aspect(mem_dc, f, inner, false);
-                } else {
-                    let old_font = SelectObject(mem_dc, app.font_normal);
-                    SetTextColor(mem_dc, COL_TEXT_MUTED);
-                    let mut tw = wide("Chọn file PNG để xem trước\nhoặc nhấn 'Mở file' để phát MP4");
-                    let mut tr = inner;
-                    DrawTextW(mem_dc, &mut tw, &mut tr, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
-                    SelectObject(mem_dc, old_font);
+                let GdiPaintCache {
+                    ref mut brushes,
+                    ref mut preview_bb,
+                    ..
+                } = *cache;
+                brushes.ensure();
+                let (mem_dc, bmp_ok, _) = preview_bb.ensure(hdc, w, h);
+                if !bmp_ok {
+                    return;
                 }
-            })
-            .is_some();
+                FillRect(mem_dc, &rc, brushes.tile_bg);
+                FrameRect(mem_dc, &rc, brushes.border);
+                SetBkMode(mem_dc, TRANSPARENT);
 
-            if mem_bmp.0 != 0 && painted {
-                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            }
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(mem_bmp);
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteObject(bg_brush);
-            let _ = DeleteObject(border_br);
+                let painted = with_app(|app| {
+                    let inner = RECT {
+                        left: 4,
+                        top: 4,
+                        right: w - 4,
+                        bottom: h - 4,
+                    };
+                    if let Some(ref f) = app.preview_frame {
+                        blit_bgra_aspect(mem_dc, f, inner, false);
+                    } else {
+                        let old_font = SelectObject(mem_dc, app.font_normal);
+                        SetTextColor(mem_dc, COL_TEXT_MUTED);
+                        let mut tw = wide(
+                            "Chọn file PNG để xem trước\nhoặc nhấn 'Mở file' để phát MP4",
+                        );
+                        let mut tr = inner;
+                        DrawTextW(
+                            mem_dc,
+                            &mut tw,
+                            &mut tr,
+                            DT_CENTER | DT_VCENTER | DT_WORDBREAK,
+                        );
+                        SelectObject(mem_dc, old_font);
+                    }
+                })
+                .is_some();
+
+                if painted {
+                    preview_bb.has_valid_image = true;
+                } else {
+                    needs_retry = true;
+                }
+                if preview_bb.has_valid_image {
+                    let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                }
+            });
+
             let _ = EndPaint(hwnd, &ps);
-            if !painted {
+            if needs_retry {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -3695,21 +4099,27 @@ unsafe extern "system" fn main_wnd_proc(
                 });
             } else if tid == TIMER_REPAINT_THROTTLE {
                 with_app(|app| {
-                    let mut need_paint = app.repaint_pending && app.active_tab == ActiveTab::LiveView;
+                    let mut fs_hint_expired = false;
                     if app.is_fullscreen {
                         if let Some(entered) = app.fullscreen_entered_at {
                             if entered.elapsed() >= Duration::from_secs(4) {
                                 app.fullscreen_entered_at = None;
-                                need_paint = true;
+                                fs_hint_expired = true;
                             }
                         }
                     }
+                    let need_paint =
+                        (app.repaint_pending && app.active_tab == ActiveTab::LiveView) || fs_hint_expired;
                     if need_paint {
                         app.repaint_pending = false;
                         if !app.is_fullscreen {
                             app.update_rec_button_label();
                         }
-                        let _ = InvalidateRect(app.controls.grid_canvas, None, false);
+                        if fs_hint_expired {
+                            let _ = InvalidateRect(app.controls.grid_canvas, None, false);
+                        } else {
+                            app.invalidate_dirty_grid_tiles();
+                        }
                     }
                     if app.pb_repaint_pending && app.active_tab == ActiveTab::Playback {
                         app.pb_repaint_pending = false;
@@ -3934,6 +4344,11 @@ unsafe extern "system" fn main_wnd_proc(
                 }
                 if let Some(mut pb) = app.pb_worker.take() {
                     pb.stop_and_join();
+                }
+            });
+            GDI_CACHE.with(|c| {
+                if let Ok(mut cache) = c.try_borrow_mut() {
+                    cache.release_all();
                 }
             });
             PostQuitMessage(0);
@@ -4351,6 +4766,7 @@ unsafe fn handle_command(hwnd_main: HWND, id: usize, notif: u32) {
                             sub_label: format!("CH{:02}", ch.channel_num),
                             rtsp_main_url: ch.rtsp_main_url.clone(),
                             rtsp_sub_url: ch.rtsp_sub_url.clone(),
+                            sub_is_auto_derived: false,
                             username: dev.username.clone(),
                             password: dev.password.clone(),
                             online: ch.online,
@@ -4765,6 +5181,8 @@ const ID_DLG_CANCEL: usize = 2002;
 const ID_DLG_TEST: usize = 2003;
 const ID_DLG_OPEN_APP_DIR: usize = 2005;
 const ID_DLG_OPEN_CFG: usize = 2006;
+const ID_DLG_MAIN_URL: usize = 2007;
+const ID_DLG_SUGGEST_SUB: usize = 2008;
 
 enum DialogKind {
     AboutHelp {
@@ -4787,6 +5205,7 @@ enum DialogKind {
         edt_name: HWND,
         edt_main: HWND,
         edt_sub: HWND,
+        last_auto_sub: String,
         edt_user: HWND,
         edt_pass: HWND,
         edt_group: HWND,
@@ -4992,8 +5411,9 @@ unsafe fn open_about_help_dialog(parent: HWND) {
          • Dahua / KBVision / Amcrest (CGI): Live, OSD, HDD, Xem lại.\r\n\
          • TVT / SuperLive (NVMS-9000 XML): Live, OSD, HDD, tra ngày có bản ghi.\r\n\
          • ONVIF Quốc tế (Profile S/G): tự gom luồng Chính/Phụ, hỗ trợ NAT.\r\n\
-         • Camera IP RTSP rời: hỗ trợ mọi luồng chuẩn H.264 (Basic / Digest Auth).\r\n\
-         • Bảo mật: mật khẩu lưu mã hóa Windows DPAPI (gắn với máy/user Windows này).\r\n\
+         • Camera IP RTSP rời: hỗ trợ luồng H.264 & H.265/HEVC (Basic/Digest, tự gợi ý Sub-stream).\r\n\
+         • Ghi hình MP4 trực tiếp (H.264 avc1 & H.265 hvc1, hỗ trợ file > 4 GB) & chụp ảnh PNG.\r\n\
+         • Bảo mật: mật khẩu mã hóa ChaCha20-HMAC-SHA256 di động (enc1:..., copy được đa máy).\r\n\
          • Nhẹ tải dùng chung: mặc định Sub-stream ở lưới nhiều ô, tự đóng luồng khuất,\r\n\
            cache Digest, giãn chu kỳ hỏi trạng thái 35s và tạm ngắt sau 60s thu nhỏ.\r\n\
          \r\n\
@@ -5189,13 +5609,42 @@ unsafe fn open_custom_cam_dialog(parent: HWND, editing: Option<CustomCameraConfi
         dlg, hinst, font, "Tên Camera:",
         editing.as_ref().map(|c| c.name.as_str()).unwrap_or(""), 16, 0,
     );
-    let edt_main = dlg_row_edit(
-        dlg, hinst, font, "URL RTSP chính:",
-        editing.as_ref().map(|c| c.rtsp_main_url.as_str()).unwrap_or("rtsp://"), 48, 0,
+    let init_main = editing
+        .as_ref()
+        .map(|c| c.rtsp_main_url.as_str())
+        .unwrap_or("rtsp://");
+    let init_sub_raw = editing
+        .as_ref()
+        .map(|c| c.rtsp_sub_url.as_str())
+        .unwrap_or("");
+    let auto_sub = if init_sub_raw.trim().is_empty() {
+        camera_app::rtsp::suggest_sub_stream_url(init_main).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let init_sub = if init_sub_raw.trim().is_empty() {
+        auto_sub.as_str()
+    } else {
+        init_sub_raw
+    };
+
+    let lbl_main = mk_lbl(dlg, hinst, "URL RTSP chính:", font);
+    mv(lbl_main, 16, 52, 130, 20);
+    let edt_main = mk_ctrl(
+        dlg,
+        hinst,
+        "EDIT",
+        init_main,
+        ES_AUTOHSCROLL as u32 | WS_TABSTOP.0,
+        WS_EX_CLIENTEDGE.0,
+        ID_DLG_MAIN_URL,
+        font,
     );
+    mv(edt_main, 150, 48, 280, 24);
+
     let edt_sub = dlg_row_edit(
         dlg, hinst, font, "URL RTSP phụ:",
-        editing.as_ref().map(|c| c.rtsp_sub_url.as_str()).unwrap_or(""), 80, 0,
+        init_sub, 80, 0,
     );
     let edt_user = dlg_row_edit(
         dlg, hinst, font, "Tài khoản:",
@@ -5227,6 +5676,8 @@ unsafe fn open_custom_cam_dialog(parent: HWND, editing: Option<CustomCameraConfi
         WPARAM(if remember_pw { BST_CHECKED } else { BST_UNCHECKED }),
         LPARAM(0),
     );
+    let btn_suggest = mk_btn(dlg, hinst, "Tự gợi ý luồng phụ", ID_DLG_SUGGEST_SUB, font);
+    mv(btn_suggest, 16, 244, 146, 30);
     let btn_ok = mk_btn(dlg, hinst, "Lưu", ID_DLG_OK, font);
     mv(btn_ok, 250, 244, 86, 30);
     let btn_cancel = mk_btn(dlg, hinst, "Hủy", ID_DLG_CANCEL, font);
@@ -5242,6 +5693,7 @@ unsafe fn open_custom_cam_dialog(parent: HWND, editing: Option<CustomCameraConfi
                 edt_name,
                 edt_main,
                 edt_sub,
+                last_auto_sub: auto_sub,
                 edt_user,
                 edt_pass,
                 edt_group,
@@ -5471,6 +5923,44 @@ unsafe extern "system" fn modal_dlg_proc(
                 return LRESULT(0);
             }
             let id = (wparam.0 & 0xFFFF) as usize;
+            let notif = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if id == ID_DLG_MAIN_URL && notif == EN_CHANGE {
+                if let DialogKind::CustomCam {
+                    edt_main,
+                    edt_sub,
+                    last_auto_sub,
+                    ..
+                } = &mut (*ptr).kind
+                {
+                    let main_txt = get_hwnd_text(*edt_main);
+                    let cur_sub = get_hwnd_text(*edt_sub);
+                    if cur_sub.trim().is_empty() || cur_sub.trim() == last_auto_sub.as_str() {
+                        let next_sub =
+                            camera_app::rtsp::suggest_sub_stream_url(&main_txt).unwrap_or_default();
+                        if cur_sub != next_sub {
+                            set_hwnd_text(*edt_sub, &next_sub);
+                        }
+                        *last_auto_sub = next_sub;
+                    }
+                }
+                return LRESULT(0);
+            }
+            if id == ID_DLG_SUGGEST_SUB {
+                if let DialogKind::CustomCam {
+                    edt_main,
+                    edt_sub,
+                    last_auto_sub,
+                    ..
+                } = &mut (*ptr).kind
+                {
+                    let main_txt = get_hwnd_text(*edt_main);
+                    if let Some(suggested) = camera_app::rtsp::suggest_sub_stream_url(&main_txt) {
+                        set_hwnd_text(*edt_sub, &suggested);
+                        *last_auto_sub = suggested;
+                    }
+                }
+                return LRESULT(0);
+            }
             if id == ID_DLG_CANCEL {
                 (*ptr).done = true;
             } else if id == ID_DLG_OPEN_APP_DIR {
@@ -5626,6 +6116,7 @@ unsafe extern "system" fn modal_dlg_proc(
                         edt_pass,
                         edt_group,
                         chk_remember,
+                        ..
                     } => {
                         let is_edit = editing_id.is_some();
                         let cid = editing_id
@@ -5837,6 +6328,14 @@ unsafe extern "system" fn modal_dlg_proc(
                         }
                         let cid = cam.id.clone();
                         let key = format!("custom:{cid}");
+                        let (sub_url, sub_is_auto_derived) = if cam.rtsp_sub_url.trim().is_empty() {
+                            match camera_app::rtsp::suggest_sub_stream_url(&cam.rtsp_main_url) {
+                                Some(derived) => (derived, true),
+                                None => (cam.rtsp_main_url.clone(), false),
+                            }
+                        } else {
+                            (cam.rtsp_sub_url.clone(), false)
+                        };
                         let updated_item = UnifiedCameraItem {
                             key: key.clone(),
                             device_id: "custom".to_string(),
@@ -5848,11 +6347,8 @@ unsafe extern "system" fn modal_dlg_proc(
                                 cam.group.clone()
                             },
                             rtsp_main_url: cam.rtsp_main_url.clone(),
-                            rtsp_sub_url: if cam.rtsp_sub_url.trim().is_empty() {
-                                cam.rtsp_main_url.clone()
-                            } else {
-                                cam.rtsp_sub_url.clone()
-                            },
+                            rtsp_sub_url: sub_url,
+                            sub_is_auto_derived,
                             username: cam.username.clone(),
                             password: cam.password.clone(),
                             online: true,
@@ -6382,172 +6878,188 @@ unsafe extern "system" fn pb_video_wnd_proc(
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
 
-            let mem_dc = CreateCompatibleDC(hdc);
-            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_bmp = SelectObject(mem_dc, mem_bmp);
-            let bg_brush = CreateSolidBrush(COL_BG_TILE);
-            let hud_brush = CreateSolidBrush(rgb(15, 23, 42));
-            let border_br = CreateSolidBrush(COL_BORDER);
-
-            FillRect(mem_dc, &rc, bg_brush);
-            FrameRect(mem_dc, &rc, border_br);
-            SetBkMode(mem_dc, TRANSPARENT);
-
-            let painted = with_app(|app| {
-                let old_font = SelectObject(mem_dc, app.font_normal);
-                let video_rect = RECT {
-                    left: 2,
-                    top: 24,
-                    right: w - 2,
-                    bottom: h - 2,
+            let mut needs_retry = false;
+            GDI_CACHE.with(|cache_cell| {
+                let Ok(mut cache) = cache_cell.try_borrow_mut() else {
+                    needs_retry = true;
+                    return;
                 };
-                if let Some(ref worker) = app.pb_worker {
-                    let mut status = PlaybackStatus::Idle;
-                    let mut fw = 0u32;
-                    let mut fh = 0u32;
-                    let mut fps = 0.0f32;
-                    let mut kbps = 0u32;
-                    let mut cur_sec = worker.start_sec;
-                    let mut is_rec = false;
-                    let mut toast: Option<String> = None;
-                    if let Ok(sh) = worker.shared.lock() {
-                        status = sh.status.clone();
-                        fw = sh.width;
-                        fh = sh.height;
-                        fps = sh.fps;
-                        kbps = sh.kbps;
-                        cur_sec = sh.current_sec;
-                        is_rec = sh.is_recording;
-                        if let Some((ref m, ts)) = sh.last_message {
-                            if ts.elapsed() < Duration::from_secs(4) {
-                                toast = Some(m.clone());
+                let GdiPaintCache {
+                    ref mut brushes,
+                    ref mut pb_video_bb,
+                    ..
+                } = *cache;
+                brushes.ensure();
+                let (mem_dc, bmp_ok, _) = pb_video_bb.ensure(hdc, w, h);
+                if !bmp_ok {
+                    return;
+                }
+
+                FillRect(mem_dc, &rc, brushes.tile_bg);
+                FrameRect(mem_dc, &rc, brushes.border);
+                SetBkMode(mem_dc, TRANSPARENT);
+
+                let painted = with_app(|app| {
+                    let old_font = SelectObject(mem_dc, app.font_normal);
+                    let video_rect = RECT {
+                        left: 2,
+                        top: 24,
+                        right: w - 2,
+                        bottom: h - 2,
+                    };
+                    if let Some(ref worker) = app.pb_worker {
+                        let mut status = PlaybackStatus::Idle;
+                        let mut fw = 0u32;
+                        let mut fh = 0u32;
+                        let mut fps = 0.0f32;
+                        let mut kbps = 0u32;
+                        let mut cur_sec = worker.start_sec;
+                        let mut is_rec = false;
+                        let mut toast: Option<String> = None;
+                        if let Ok(sh) = worker.shared.lock() {
+                            status = sh.status.clone();
+                            fw = sh.width;
+                            fh = sh.height;
+                            fps = sh.fps;
+                            kbps = sh.kbps;
+                            cur_sec = sh.current_sec;
+                            is_rec = sh.is_recording;
+                            if let Some((ref m, ts)) = sh.last_message {
+                                if ts.elapsed() < Duration::from_secs(4) {
+                                    toast = Some(m.clone());
+                                }
+                            }
+                            if sh.frame_seq != app.pb_cached_seq {
+                                if let Some(ref f) = sh.latest_frame {
+                                    app.pb_cached_frame = Some(Arc::clone(f));
+                                    app.pb_cached_seq = sh.frame_seq;
+                                }
                             }
                         }
-                        if sh.frame_seq != app.pb_cached_seq {
-                            if let Some(ref f) = sh.latest_frame {
-                                app.pb_cached_frame = Some(Arc::clone(f));
-                                app.pb_cached_seq = sh.frame_seq;
-                            }
+                        app.pb_current_sec = Some(cur_sec);
+
+                        if let Some(ref frame) = app.pb_cached_frame {
+                            blit_bgra_aspect(mem_dc, frame, video_rect, false);
+                        } else {
+                            let txt = match &status {
+                                PlaybackStatus::Connecting => "Đang kết nối luồng xem lại...",
+                                PlaybackStatus::Error(e) => e.as_str(),
+                                PlaybackStatus::Finished => "Đã phát hết đoạn ghi hình.",
+                                _ => "Đang chờ khung hình...",
+                            };
+                            SetTextColor(
+                                mem_dc,
+                                if matches!(status, PlaybackStatus::Error(_)) {
+                                    COL_RED
+                                } else {
+                                    COL_TEXT_MUTED
+                                },
+                            );
+                            let mut tw = wide(txt);
+                            let mut tr = video_rect;
+                            DrawTextW(
+                                mem_dc,
+                                &mut tw,
+                                &mut tr,
+                                DT_CENTER | DT_VCENTER | DT_WORDBREAK,
+                            );
                         }
-                    }
-                    app.pb_current_sec = Some(cur_sec);
 
-                    if let Some(ref frame) = app.pb_cached_frame {
-                        blit_bgra_aspect(mem_dc, frame, video_rect, false);
-                    } else {
-                        let txt = match &status {
-                            PlaybackStatus::Connecting => "Đang kết nối luồng xem lại...",
-                            PlaybackStatus::Error(e) => e.as_str(),
-                            PlaybackStatus::Finished => "Đã phát hết đoạn ghi hình.",
-                            _ => "Đang chờ khung hình...",
+                        let hud_rect = RECT {
+                            left: 1,
+                            top: 1,
+                            right: w - 1,
+                            bottom: 24,
                         };
-                        SetTextColor(
-                            mem_dc,
-                            if matches!(status, PlaybackStatus::Error(_)) {
-                                COL_RED
-                            } else {
-                                COL_TEXT_MUTED
-                            },
-                        );
-                        let mut tw = wide(txt);
-                        let mut tr = video_rect;
-                        DrawTextW(mem_dc, &mut tw, &mut tr, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
-                    }
-
-                    let hud_rect = RECT {
-                        left: 1,
-                        top: 1,
-                        right: w - 1,
-                        bottom: 24,
-                    };
-                    FillRect(mem_dc, &hud_rect, hud_brush);
-                    let st_lbl = match status {
-                        PlaybackStatus::Paused => "TẠM DỪNG",
-                        PlaybackStatus::Finished => "KẾT THÚC",
-                        PlaybackStatus::Connecting => "ĐANG KẾT NỐI",
-                        _ => "XEM LẠI",
-                    };
-                    let hud_text = if fw > 0 {
-                        format!(
-                            " [{st_lbl}]  {}  {} {}  [{}×]  {}×{}  {:.1}fps  {}kbps{}",
-                            worker.cam_name,
-                            worker.date_ymd,
-                            format_hms(cur_sec),
-                            worker.speed,
-                            fw,
-                            fh,
-                            fps,
-                            kbps,
-                            if is_rec { "  ●REC" } else { "" }
-                        )
-                    } else {
-                        format!(
-                            " [{st_lbl}]  {}  {} {}  [{}×]",
-                            worker.cam_name,
-                            worker.date_ymd,
-                            format_hms(cur_sec),
-                            worker.speed
-                        )
-                    };
-                    SetTextColor(mem_dc, if is_rec { COL_RED } else { COL_CYAN });
-                    let mut hw = wide(&hud_text);
-                    let mut hr = hud_rect;
-                    DrawTextW(
-                        mem_dc,
-                        &mut hw,
-                        &mut hr,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-                    );
-
-                    if let Some(m) = toast {
-                        let mr = RECT {
-                            left: 10,
-                            top: h - 30,
-                            right: w - 10,
-                            bottom: h - 6,
+                        FillRect(mem_dc, &hud_rect, brushes.hud_bg);
+                        let st_lbl = match status {
+                            PlaybackStatus::Paused => "TẠM DỪNG",
+                            PlaybackStatus::Finished => "KẾT THÚC",
+                            PlaybackStatus::Connecting => "ĐANG KẾT NỐI",
+                            _ => "XEM LẠI",
                         };
-                        FillRect(mem_dc, &mr, hud_brush);
-                        SetTextColor(mem_dc, COL_GREEN);
-                        let mut mw = wide(&m);
-                        let mut mrr = mr;
+                        let hud_text = if fw > 0 {
+                            format!(
+                                " [{st_lbl}]  {}  {} {}  [{}×]  {}×{}  {:.1}fps  {}kbps{}",
+                                worker.cam_name,
+                                worker.date_ymd,
+                                format_hms(cur_sec),
+                                worker.speed,
+                                fw,
+                                fh,
+                                fps,
+                                kbps,
+                                if is_rec { "  ●REC" } else { "" }
+                            )
+                        } else {
+                            format!(
+                                " [{st_lbl}]  {}  {} {}  [{}×]",
+                                worker.cam_name,
+                                worker.date_ymd,
+                                format_hms(cur_sec),
+                                worker.speed
+                            )
+                        };
+                        SetTextColor(mem_dc, if is_rec { COL_RED } else { COL_CYAN });
+                        let mut hw = wide(&hud_text);
+                        let mut hr = hud_rect;
                         DrawTextW(
                             mem_dc,
-                            &mut mw,
-                            &mut mrr,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            &mut hw,
+                            &mut hr,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                         );
-                    }
-                } else {
-                    let msg = if let Some(ref note) = app.pb_note {
-                        note.clone()
-                    } else {
-                        "Chọn đầu ghi, kênh và ngày rồi nhấn 'Tìm bản ghi' để xem lại.\nSau đó chọn một đoạn ghi hình hoặc nhấn trực tiếp lên thanh thời gian 24 giờ bên dưới.".to_string()
-                    };
-                    SetTextColor(mem_dc, COL_TEXT_MUTED);
-                    let mut tw = wide(&msg);
-                    let mut tr = RECT {
-                        left: 24,
-                        top: 24,
-                        right: w - 24,
-                        bottom: h - 24,
-                    };
-                    DrawTextW(mem_dc, &mut tw, &mut tr, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
-                }
-                SelectObject(mem_dc, old_font);
-            })
-            .is_some();
 
-            if mem_bmp.0 != 0 && painted {
-                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            }
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(mem_bmp);
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteObject(bg_brush);
-            let _ = DeleteObject(hud_brush);
-            let _ = DeleteObject(border_br);
+                        if let Some(m) = toast {
+                            let mr = RECT {
+                                left: 10,
+                                top: h - 30,
+                                right: w - 10,
+                                bottom: h - 6,
+                            };
+                            FillRect(mem_dc, &mr, brushes.hud_bg);
+                            SetTextColor(mem_dc, COL_GREEN);
+                            let mut mw = wide(&m);
+                            let mut mrr = mr;
+                            DrawTextW(
+                                mem_dc,
+                                &mut mw,
+                                &mut mrr,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                            );
+                        }
+                    } else {
+                        let msg = if let Some(ref note) = app.pb_note {
+                            note.clone()
+                        } else {
+                            "Chọn đầu ghi, kênh và ngày rồi nhấn 'Tìm bản ghi' để xem lại.\nSau đó chọn một đoạn ghi hình hoặc nhấn trực tiếp lên thanh thời gian 24 giờ bên dưới.".to_string()
+                        };
+                        SetTextColor(mem_dc, COL_TEXT_MUTED);
+                        let mut tw = wide(&msg);
+                        let mut tr = RECT {
+                            left: 24,
+                            top: 24,
+                            right: w - 24,
+                            bottom: h - 24,
+                        };
+                        DrawTextW(mem_dc, &mut tw, &mut tr, DT_CENTER | DT_VCENTER | DT_WORDBREAK);
+                    }
+                    SelectObject(mem_dc, old_font);
+                })
+                .is_some();
+
+                if painted {
+                    pb_video_bb.has_valid_image = true;
+                } else {
+                    needs_retry = true;
+                }
+                if pb_video_bb.has_valid_image {
+                    let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                }
+            });
+
             let _ = EndPaint(hwnd, &ps);
-            if !painted {
+            if needs_retry {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)
@@ -6600,117 +7112,123 @@ unsafe extern "system" fn pb_timeline_wnd_proc(
             let w = (rc.right - rc.left).max(1);
             let h = (rc.bottom - rc.top).max(1);
 
-            let mem_dc = CreateCompatibleDC(hdc);
-            let mem_bmp = CreateCompatibleBitmap(hdc, w, h);
-            let old_bmp = SelectObject(mem_dc, mem_bmp);
-            let bg_brush = CreateSolidBrush(COL_BG_PANEL);
-            let track_brush = CreateSolidBrush(rgb(30, 41, 59));
-            let seg_brush = CreateSolidBrush(rgb(16, 185, 129));
-            let border_br = CreateSolidBrush(COL_BORDER);
-            let tick_br = CreateSolidBrush(rgb(100, 116, 139));
-            let cursor_br = CreateSolidBrush(COL_RED);
-
-            FillRect(mem_dc, &rc, bg_brush);
-            FrameRect(mem_dc, &rc, border_br);
-            SetBkMode(mem_dc, TRANSPARENT);
-
-            let pad = 12i32;
-            let bar_w = (w - pad * 2).max(10);
-            let bar_top = 20i32;
-            let bar_bot = h - 18;
-            let bar_rc = RECT {
-                left: pad,
-                top: bar_top,
-                right: pad + bar_w,
-                bottom: bar_bot,
-            };
-            FillRect(mem_dc, &bar_rc, track_brush);
-
-            let painted = with_app(|app| {
-                let old_font = SelectObject(mem_dc, app.font_small);
-                for seg in &app.pb_segments {
-                    let sx = pad + ((seg.start_sec as f64 / 86400.0) * bar_w as f64) as i32;
-                    let ex = pad + ((seg.end_sec as f64 / 86400.0) * bar_w as f64) as i32;
-                    let sr = RECT {
-                        left: sx.max(pad),
-                        top: bar_top + 1,
-                        right: ex.max(sx + 2).min(pad + bar_w),
-                        bottom: bar_bot - 1,
-                    };
-                    FillRect(mem_dc, &sr, seg_brush);
+            let mut needs_retry = false;
+            GDI_CACHE.with(|cache_cell| {
+                let Ok(mut cache) = cache_cell.try_borrow_mut() else {
+                    needs_retry = true;
+                    return;
+                };
+                let GdiPaintCache {
+                    ref mut brushes,
+                    ref mut pb_timeline_bb,
+                    ..
+                } = *cache;
+                brushes.ensure();
+                let (mem_dc, bmp_ok, _) = pb_timeline_bb.ensure(hdc, w, h);
+                if !bmp_ok {
+                    return;
                 }
 
-                // Hour ticks every 2 hours
-                SetTextColor(mem_dc, COL_TEXT_MUTED);
-                for hour in (0..=24).step_by(2) {
-                    let tx = pad + ((hour as f64 / 24.0) * bar_w as f64) as i32;
-                    let tr = RECT {
-                        left: tx,
-                        top: bar_bot,
-                        right: tx + 1,
-                        bottom: bar_bot + 4,
-                    };
-                    FillRect(mem_dc, &tr, tick_br);
-                    let lbl = format!("{hour:02}");
-                    let mut lw = wide(&lbl);
-                    let mut lr = RECT {
-                        left: (tx - 12).max(0),
-                        top: bar_bot + 3,
-                        right: (tx + 14).min(w),
-                        bottom: h,
-                    };
-                    DrawTextW(mem_dc, &mut lw, &mut lr, DT_CENTER | DT_SINGLELINE);
-                }
+                FillRect(mem_dc, &rc, brushes.panel_bg);
+                FrameRect(mem_dc, &rc, brushes.border);
+                SetBkMode(mem_dc, TRANSPARENT);
 
-                // Current playhead & label
-                if let Some(cur) = app.pb_current_sec {
-                    let cx = pad + ((cur as f64 / 86400.0) * bar_w as f64) as i32;
-                    let cr = RECT {
-                        left: (cx - 1).max(pad),
-                        top: bar_top - 3,
-                        right: (cx + 1).min(pad + bar_w),
-                        bottom: bar_bot + 3,
-                    };
-                    FillRect(mem_dc, &cr, cursor_br);
-                    SetTextColor(mem_dc, COL_CYAN);
-                    let mut cw = wide(&format!("Vị trí: {}", format_hms(cur)));
-                    let mut tr = RECT {
-                        left: pad,
-                        top: 2,
-                        right: w - pad,
-                        bottom: 18,
-                    };
-                    DrawTextW(mem_dc, &mut cw, &mut tr, DT_LEFT | DT_SINGLELINE);
-                } else {
+                let pad = 12i32;
+                let bar_w = (w - pad * 2).max(10);
+                let bar_top = 20i32;
+                let bar_bot = h - 18;
+                let bar_rc = RECT {
+                    left: pad,
+                    top: bar_top,
+                    right: pad + bar_w,
+                    bottom: bar_bot,
+                };
+                FillRect(mem_dc, &bar_rc, brushes.tl_track);
+
+                let painted = with_app(|app| {
+                    let old_font = SelectObject(mem_dc, app.font_small);
+                    for seg in &app.pb_segments {
+                        let sx = pad + ((seg.start_sec as f64 / 86400.0) * bar_w as f64) as i32;
+                        let ex = pad + ((seg.end_sec as f64 / 86400.0) * bar_w as f64) as i32;
+                        let sr = RECT {
+                            left: sx.max(pad),
+                            top: bar_top + 1,
+                            right: ex.max(sx + 2).min(pad + bar_w),
+                            bottom: bar_bot - 1,
+                        };
+                        FillRect(mem_dc, &sr, brushes.tl_seg);
+                    }
+
+                    // Hour ticks every 2 hours
                     SetTextColor(mem_dc, COL_TEXT_MUTED);
-                    let mut cw = wide("Thanh thời gian 24 giờ — nhấp vào vùng xanh để phát");
-                    let mut tr = RECT {
-                        left: pad,
-                        top: 2,
-                        right: w - pad,
-                        bottom: 18,
-                    };
-                    DrawTextW(mem_dc, &mut cw, &mut tr, DT_LEFT | DT_SINGLELINE);
+                    for hour in (0..=24).step_by(2) {
+                        let tx = pad + ((hour as f64 / 24.0) * bar_w as f64) as i32;
+                        let tr = RECT {
+                            left: tx,
+                            top: bar_bot,
+                            right: tx + 1,
+                            bottom: bar_bot + 4,
+                        };
+                        FillRect(mem_dc, &tr, brushes.tl_tick);
+                        let lbl = format!("{hour:02}");
+                        let mut lw = wide(&lbl);
+                        let mut lr = RECT {
+                            left: (tx - 12).max(0),
+                            top: bar_bot + 3,
+                            right: (tx + 14).min(w),
+                            bottom: h,
+                        };
+                        DrawTextW(mem_dc, &mut lw, &mut lr, DT_CENTER | DT_SINGLELINE);
+                    }
+
+                    // Current playhead & label
+                    if let Some(cur) = app.pb_current_sec {
+                        let cx = pad + ((cur as f64 / 86400.0) * bar_w as f64) as i32;
+                        let cr = RECT {
+                            left: (cx - 1).max(pad),
+                            top: bar_top - 3,
+                            right: (cx + 1).min(pad + bar_w),
+                            bottom: bar_bot + 3,
+                        };
+                        FillRect(mem_dc, &cr, brushes.cursor_red);
+                        SetTextColor(mem_dc, COL_CYAN);
+                        let mut cw = wide(&format!("Vị trí: {}", format_hms(cur)));
+                        let mut tr = RECT {
+                            left: pad,
+                            top: 2,
+                            right: w - pad,
+                            bottom: 18,
+                        };
+                        DrawTextW(mem_dc, &mut cw, &mut tr, DT_LEFT | DT_SINGLELINE);
+                    } else {
+                        SetTextColor(mem_dc, COL_TEXT_MUTED);
+                        let mut cw =
+                            wide("Thanh thời gian 24 giờ — nhấp vào vùng xanh để phát");
+                        let mut tr = RECT {
+                            left: pad,
+                            top: 2,
+                            right: w - pad,
+                            bottom: 18,
+                        };
+                        DrawTextW(mem_dc, &mut cw, &mut tr, DT_LEFT | DT_SINGLELINE);
+                    }
+
+                    SelectObject(mem_dc, old_font);
+                })
+                .is_some();
+
+                if painted {
+                    pb_timeline_bb.has_valid_image = true;
+                } else {
+                    needs_retry = true;
                 }
+                if pb_timeline_bb.has_valid_image {
+                    let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+                }
+            });
 
-                SelectObject(mem_dc, old_font);
-            })
-            .is_some();
-
-            if mem_bmp.0 != 0 && painted {
-                let _ = BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
-            }
-            SelectObject(mem_dc, old_bmp);
-            let _ = DeleteObject(mem_bmp);
-            let _ = DeleteDC(mem_dc);
-            let _ = DeleteObject(bg_brush);
-            let _ = DeleteObject(track_brush);
-            let _ = DeleteObject(seg_brush);
-            let _ = DeleteObject(border_br);
-            let _ = DeleteObject(tick_br);
-            let _ = DeleteObject(cursor_br);
             let _ = EndPaint(hwnd, &ps);
-            if !painted {
+            if needs_retry {
                 let _ = InvalidateRect(hwnd, None, false);
             }
             LRESULT(0)

@@ -2,7 +2,7 @@ use crate::decoder::{DecodedFrame, H264MfDecoder};
 use crate::recorder::{save_snapshot, Mp4H264Recorder};
 use crate::rtsp::{RtspClient, RtspConfig, VideoCodec};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -84,6 +84,7 @@ pub struct StreamWorkerHandle {
     record_flag: Arc<AtomicBool>,
     snapshot_flag: Arc<AtomicBool>,
     low_cpu_flag: Arc<AtomicBool>,
+    target_view_px: Arc<AtomicU32>,
     join_handle: Option<JoinHandle<()>>,
 }
 
@@ -101,16 +102,47 @@ impl StreamWorkerHandle {
         low_cpu_flag: Arc<AtomicBool>,
         on_update: Option<FrameNotifyFn>,
     ) -> Self {
+        Self::start_with_fallback(
+            cam_key,
+            cam_name,
+            rtsp_url,
+            None,
+            username,
+            password,
+            is_main_stream,
+            snapshots_dir,
+            recordings_dir,
+            low_cpu_flag,
+            on_update,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_fallback(
+        cam_key: String,
+        cam_name: String,
+        rtsp_url: String,
+        fallback_rtsp_url: Option<String>,
+        username: Option<String>,
+        password: Option<String>,
+        is_main_stream: bool,
+        snapshots_dir: String,
+        recordings_dir: String,
+        low_cpu_flag: Arc<AtomicBool>,
+        on_update: Option<FrameNotifyFn>,
+    ) -> Self {
         let shared = Arc::new(Mutex::new(SlotSharedState::default()));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let record_flag = Arc::new(AtomicBool::new(false));
         let snapshot_flag = Arc::new(AtomicBool::new(false));
+        let target_view_px = Arc::new(AtomicU32::new(0));
 
         let shared_t = Arc::clone(&shared);
         let stop_t = Arc::clone(&stop_flag);
         let record_t = Arc::clone(&record_flag);
         let snapshot_t = Arc::clone(&snapshot_flag);
         let low_cpu_t = Arc::clone(&low_cpu_flag);
+        let target_view_t = Arc::clone(&target_view_px);
         let cam_name_t = cam_name.clone();
         let cam_key_hash: u64 = cam_key
             .bytes()
@@ -119,7 +151,8 @@ impl StreamWorkerHandle {
 
         let join_handle = thread::spawn(move || {
             let _active_guard = ActiveStreamGuard::acquire();
-            let rtsp_cfg = RtspConfig::live(rtsp_url, username, password);
+            let mut active_url = rtsp_url;
+            let mut pending_fallback = fallback_rtsp_url.filter(|fb| !fb.is_empty() && fb != &active_url);
 
             let mut decoder: Option<H264MfDecoder> = None;
             let mut recorder: Option<Mp4H264Recorder> = None;
@@ -135,9 +168,19 @@ impl StreamWorkerHandle {
                 }
                 notify(&on_update);
 
+                let rtsp_cfg = RtspConfig::live(active_url.clone(), username.clone(), password.clone());
                 let mut client = match RtspClient::connect(&rtsp_cfg) {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        pending_fallback = None;
+                        c
+                    }
                     Err(e) => {
+                        if let Some(fb_url) = pending_fallback.take() {
+                            // Auto-derived sub-stream was unsupported on this camera;
+                            // seamlessly fall back to main stream URL immediately.
+                            active_url = fb_url;
+                            continue;
+                        }
                         let fatal_codec = e.contains("chưa được hỗ trợ");
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         let base_secs = match consecutive_failures {
@@ -159,7 +202,7 @@ impl StreamWorkerHandle {
                 };
 
                 let stream_codec = client.codec;
-                if stream_codec != VideoCodec::H264 && recorder.is_some() {
+                if recorder.as_ref().map(|r| r.codec() != stream_codec).unwrap_or(false) {
                     sync_recorder_stop(&mut recorder, &record_t, &shared_t, &on_update);
                 }
                 if let Ok(mut s) = shared_t.lock() {
@@ -223,54 +266,42 @@ impl StreamWorkerHandle {
 
                     bytes_in_window += frame.raw_bytes;
 
-                    // Handle MP4 recording start/write/stop at full frame rate (H.264 muxer only)
+                    // Handle direct MP4 recording start/write/stop at full frame rate (H.264 & H.265)
                     let want_rec = record_t.load(Ordering::Relaxed);
                     if want_rec && recorder.is_none() {
-                        if stream_codec != VideoCodec::H264 {
-                            record_t.store(false, Ordering::Relaxed);
-                            if let Ok(mut s) = shared_t.lock() {
-                                s.is_recording = false;
-                                s.last_message = Some((
-                                    "Chưa hỗ trợ ghi MP4 trực tiếp cho luồng H.265 (chụp ảnh PNG vẫn hoạt động)."
-                                        .to_string(),
-                                    Instant::now(),
-                                ));
+                        match Mp4H264Recorder::start_for_codec(
+                            &cam_name_t,
+                            &recordings_dir,
+                            last_dims.0,
+                            last_dims.1,
+                            stream_codec,
+                        ) {
+                            Ok(r) => {
+                                if let Ok(mut s) = shared_t.lock() {
+                                    s.is_recording = true;
+                                    s.recording_path = Some(r.path.clone());
+                                    s.last_message = Some((
+                                        format!(
+                                            "Đang ghi: {}",
+                                            r.path
+                                                .file_name()
+                                                .unwrap_or_default()
+                                                .to_string_lossy()
+                                        ),
+                                        Instant::now(),
+                                    ));
+                                }
+                                notify(&on_update);
+                                recorder = Some(r);
                             }
-                            notify(&on_update);
-                        } else {
-                            match Mp4H264Recorder::start(
-                                &cam_name_t,
-                                &recordings_dir,
-                                last_dims.0,
-                                last_dims.1,
-                            ) {
-                                Ok(r) => {
-                                    if let Ok(mut s) = shared_t.lock() {
-                                        s.is_recording = true;
-                                        s.recording_path = Some(r.path.clone());
-                                        s.last_message = Some((
-                                            format!(
-                                                "Đang ghi: {}",
-                                                r.path
-                                                    .file_name()
-                                                    .unwrap_or_default()
-                                                    .to_string_lossy()
-                                            ),
-                                            Instant::now(),
-                                        ));
-                                    }
-                                    notify(&on_update);
-                                    recorder = Some(r);
+                            Err(e) => {
+                                record_t.store(false, Ordering::Relaxed);
+                                if let Ok(mut s) = shared_t.lock() {
+                                    s.is_recording = false;
+                                    s.last_message =
+                                        Some((format!("Lỗi ghi hình: {e}"), Instant::now()));
                                 }
-                                Err(e) => {
-                                    record_t.store(false, Ordering::Relaxed);
-                                    if let Ok(mut s) = shared_t.lock() {
-                                        s.is_recording = false;
-                                        s.last_message =
-                                            Some((format!("Lỗi ghi hình: {e}"), Instant::now()));
-                                    }
-                                    notify(&on_update);
-                                }
+                                notify(&on_update);
                             }
                         }
                     } else if !want_rec && recorder.is_some() {
@@ -279,9 +310,10 @@ impl StreamWorkerHandle {
 
                     if let Some(ref mut rec) = recorder {
                         rec.update_dimensions(last_dims.0, last_dims.1);
-                        let _ = rec.write_annex_b_frame(
+                        let _ = rec.write_annex_b_frame_ext(
                             &frame.annex_b,
                             frame.rtp_timestamp,
+                            client.vps.as_deref(),
                             client.sps.as_deref(),
                             client.pps.as_deref(),
                         );
@@ -314,17 +346,24 @@ impl StreamWorkerHandle {
                     let should_extract_ui = want_snap_pending
                         || !session_decoded_any
                         || last_ui_push.elapsed() >= min_ui_interval;
+                    let extract_target = if !should_extract_ui {
+                        None
+                    } else if want_snap_pending {
+                        // Snapshots must always capture full native camera resolution
+                        Some((0, 0))
+                    } else {
+                        let packed = target_view_t.load(Ordering::Relaxed);
+                        Some((packed >> 16, packed & 0xFFFF))
+                    };
 
-                    match decoder.decode_with_options(&frame.annex_b, should_extract_ui) {
+                    match decoder.decode_with_target(&frame.annex_b, extract_target) {
                         Ok((decoded_list, dims_opt)) => {
                             let maybe_decoded = decoded_list.into_iter().last();
                             if maybe_decoded.is_some() || dims_opt.is_some() {
                                 consecutive_failures = 0;
-                                if let Some((dw, dh)) = maybe_decoded
-                                    .as_ref()
-                                    .map(|d| (d.width, d.height))
-                                    .or(dims_opt)
-                                {
+                                if let Some((dw, dh)) = dims_opt.or_else(|| {
+                                    maybe_decoded.as_ref().map(|d| (d.width, d.height))
+                                }) {
                                     last_dims = (dw, dh);
                                 }
 
@@ -355,8 +394,8 @@ impl StreamWorkerHandle {
 
                                     if let Ok(mut s) = shared_t.lock() {
                                         s.status = StreamStatus::Streaming;
-                                        s.metrics.width = decoded.width;
-                                        s.metrics.height = decoded.height;
+                                        s.metrics.width = last_dims.0;
+                                        s.metrics.height = last_dims.1;
                                         if elapsed >= 1.0 {
                                             s.metrics.fps = frames_in_window as f32 / elapsed;
                                             s.metrics.bitrate_kbps =
@@ -431,8 +470,14 @@ impl StreamWorkerHandle {
             record_flag,
             snapshot_flag,
             low_cpu_flag,
+            target_view_px,
             join_handle: Some(join_handle),
         }
+    }
+
+    pub fn set_target_view_size(&self, w: u32, h: u32) {
+        let packed = (w.min(0xFFFF) << 16) | h.min(0xFFFF);
+        self.target_view_px.store(packed, Ordering::Relaxed);
     }
 
     pub fn request_snapshot(&self) {

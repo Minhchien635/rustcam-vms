@@ -1,6 +1,6 @@
 use crate::decoder::{DecodedFrame, H264MfDecoder};
 use crate::recorder::{save_snapshot, Mp4H264Recorder};
-use crate::rtsp::{RtspClient, RtspConfig, VideoCodec};
+use crate::rtsp::{RtspClient, RtspConfig};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -204,40 +204,35 @@ impl PlaybackWorkerHandle {
                     }
                 }
 
-                // Handle MP4 clip export (H.264 muxer only)
+                // Handle direct MP4 clip export (H.264 & H.265)
                 let want_rec = rec_t.load(Ordering::Relaxed);
                 if want_rec && recorder.is_none() {
-                    if stream_codec != VideoCodec::H264 {
-                        rec_t.store(false, Ordering::Relaxed);
-                        if let Ok(mut s) = shared_t.lock() {
-                            s.last_message = Some((
-                                "Chưa hỗ trợ lưu MP4 trực tiếp cho luồng H.265 (chụp ảnh PNG vẫn hoạt động)."
-                                    .to_string(),
-                                Instant::now(),
-                            ));
-                        }
-                    } else {
-                        let tag = format!("clip_{cam_name_t}");
-                        match Mp4H264Recorder::start(&tag, &recordings_dir, last_dims.0, last_dims.1) {
-                            Ok(r) => {
-                                if let Ok(mut s) = shared_t.lock() {
-                                    s.is_recording = true;
-                                    s.last_message = Some((
-                                        format!(
-                                            "Đang lưu đoạn: {}",
-                                            r.path.file_name().unwrap_or_default().to_string_lossy()
-                                        ),
-                                        Instant::now(),
-                                    ));
-                                }
-                                recorder = Some(r);
+                    let tag = format!("clip_{cam_name_t}");
+                    match Mp4H264Recorder::start_for_codec(
+                        &tag,
+                        &recordings_dir,
+                        last_dims.0,
+                        last_dims.1,
+                        stream_codec,
+                    ) {
+                        Ok(r) => {
+                            if let Ok(mut s) = shared_t.lock() {
+                                s.is_recording = true;
+                                s.last_message = Some((
+                                    format!(
+                                        "Đang lưu đoạn: {}",
+                                        r.path.file_name().unwrap_or_default().to_string_lossy()
+                                    ),
+                                    Instant::now(),
+                                ));
                             }
-                            Err(e) => {
-                                rec_t.store(false, Ordering::Relaxed);
-                                if let Ok(mut s) = shared_t.lock() {
-                                    s.last_message =
-                                        Some((format!("Lỗi lưu MP4: {e}"), Instant::now()));
-                                }
+                            recorder = Some(r);
+                        }
+                        Err(e) => {
+                            rec_t.store(false, Ordering::Relaxed);
+                            if let Ok(mut s) = shared_t.lock() {
+                                s.last_message =
+                                    Some((format!("Lỗi lưu MP4: {e}"), Instant::now()));
                             }
                         }
                     }
@@ -246,9 +241,10 @@ impl PlaybackWorkerHandle {
                 }
 
                 if let Some(ref mut rec) = recorder {
-                    let _ = rec.write_annex_b_frame(
+                    let _ = rec.write_annex_b_frame_ext(
                         &pkt.annex_b,
                         pkt.rtp_timestamp,
+                        client.vps.as_deref(),
                         client.sps.as_deref(),
                         client.pps.as_deref(),
                     );

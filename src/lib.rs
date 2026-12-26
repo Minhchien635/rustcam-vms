@@ -2,6 +2,7 @@ pub mod config;
 pub mod crypto;
 pub mod dahua;
 pub mod decoder;
+pub mod http_keepalive;
 pub mod isapi;
 pub mod nvr;
 pub mod nvms;
