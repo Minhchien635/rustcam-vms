@@ -315,6 +315,7 @@ pub struct ItConfigGuide {
     pub cac_giao_thuc_protocol: [&'static str; 5],
     pub gioi_han_luong_max_rtsp_streams: &'static str,
     pub luu_phien_xem_view_session: &'static str,
+    pub tu_khoi_dong_auto_start_on_boot: &'static str,
     pub mau_url_rtsp_pho_bien: [&'static str; 4],
     pub vi_du_devices: Vec<NvrDeviceConfig>,
     pub vi_du_custom_cameras: Vec<CustomCameraConfig>,
@@ -334,6 +335,7 @@ impl Default for ItConfigGuide {
             ],
             gioi_han_luong_max_rtsp_streams: "Đặt null để app tự bảo vệ theo chuẩn dùng chung (TVT=6, ONVIF=12, Hikvision/Dahua=16). Nếu IT điền số thủ công, app vẫn ép trần cứng an toàn (TVT<=8, ONVIF<=16, Hikvision/Dahua<=24).",
             luu_phien_xem_view_session: "App tự động lưu kích thước lưới, các kênh đang xem theo từng ô, chất lượng luồng, chế độ tiết kiệm CPU và trạng thái phóng to cửa sổ khi thoát. Khi mở lại, app khôi phục y hệt và chỉ tự thay bằng kênh online khác nếu đầu ghi tắt/lỗi hoặc kênh đã offline.",
+            tu_khoi_dong_auto_start_on_boot: "Đặt auto_start_on_boot=true (hoặc tick 'Tự bật xem khi mở máy' trên giao diện) để app tự đăng ký khởi động cùng Windows (HKCU\\...\\Run) và tự động kết nối phát camera ngay khi mở máy.",
             mau_url_rtsp_pho_bien: [
                 "Hikvision: rtsp://<ip>:554/Streaming/Channels/101 (chính) | 102 (phụ)",
                 "Dahua/KBVision: rtsp://<ip>:554/cam/realmonitor?channel=1&subtype=0 (chính) | subtype=1 (phụ)",
@@ -463,6 +465,8 @@ pub struct AppConfig {
     pub recordings_dir: String,
     #[serde(default)]
     pub view_session: Option<ViewSessionConfig>,
+    #[serde(default)]
+    pub auto_start_on_boot: bool,
 }
 
 fn default_snapshots_dir() -> String {
@@ -483,6 +487,7 @@ impl Default for AppConfig {
             snapshots_dir: default_snapshots_dir(),
             recordings_dir: default_recordings_dir(),
             view_session: None,
+            auto_start_on_boot: false,
         }
     }
 }
@@ -495,6 +500,11 @@ impl AppConfig {
                 if p.exists() {
                     return p;
                 }
+                let cwd_p = PathBuf::from(CONFIG_FILE_NAME);
+                if cwd_p.exists() {
+                    return cwd_p;
+                }
+                return p;
             }
         }
         PathBuf::from(CONFIG_FILE_NAME)
@@ -818,6 +828,7 @@ mod tests {
             snapshots_dir: "snapshots".to_string(),
             recordings_dir: "recordings".to_string(),
             view_session: None,
+            auto_start_on_boot: false,
         };
         cfg.save_to(&tmp_path).expect("save_to failed");
 
@@ -923,7 +934,27 @@ mod tests {
         let legacy_json = r#"{"schema_version":4,"devices":[],"custom_cameras":[]}"#;
         let legacy: AppConfig = serde_json::from_str(legacy_json).expect("parse legacy");
         assert!(legacy.view_session.is_none());
+        assert!(!legacy.auto_start_on_boot);
         let _ = fs::remove_file(&tmp_path);
+    }
+
+    #[test]
+    fn test_auto_start_on_boot_roundtrip_and_default() {
+        let tmp_path = PathBuf::from("target/test_cfg_autostart.json");
+        let cfg = AppConfig {
+            auto_start_on_boot: true,
+            ..AppConfig::default()
+        };
+        cfg.save_to(&tmp_path).expect("save autostart config");
+        let raw = fs::read_to_string(&tmp_path).expect("read autostart json");
+        assert!(raw.contains("\"auto_start_on_boot\": true"));
+        let reloaded: AppConfig = serde_json::from_str(&raw).expect("parse autostart json");
+        assert!(reloaded.auto_start_on_boot);
+        let _ = fs::remove_file(&tmp_path);
+
+        let legacy_json = r#"{"schema_version":5,"devices":[],"custom_cameras":[]}"#;
+        let legacy: AppConfig = serde_json::from_str(legacy_json).expect("parse legacy");
+        assert!(!legacy.auto_start_on_boot);
     }
 
     #[test]

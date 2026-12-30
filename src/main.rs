@@ -6,6 +6,12 @@ use std::fs::OpenOptions;
 use std::io::Write;
 
 fn main() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::env::set_current_dir(dir);
+        }
+    }
+
     std::panic::set_hook(Box::new(|info| {
         let log_path = std::env::current_exe()
             .ok()

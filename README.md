@@ -10,6 +10,7 @@ Phần mềm **Xem & Quản Lí Camera Đa Hãng** viết hoàn toàn bằng **R
 - **Bảo mật mật khẩu cục bộ & di động**: mã hóa mật khẩu bằng **ChaCha20-HMAC-SHA256** (`enc1:...`, copy được giữa các máy Windows 7–11); tự nâng cấp từ file `dpapi:...` cũ; hỗ trợ tùy chọn không lưu mật khẩu (hỏi lại mỗi lần mở).
 - **Nhẹ tải cho môi trường dùng chung đầu ghi**: ưu tiên Sub-stream (SD) ở lưới nhiều ô (tự gợi ý link Sub-stream cho cả camera RTSP rời), tái sử dụng kết nối HTTP Keep-Alive, tự `TEARDOWN` luồng khuất, cache xác thực HTTP/RTSP Digest, giãn cách bắt tay theo hãng, giãn chu kỳ poll `35s` kèm backoff, tự tạm ngắt luồng sau 60s thu nhỏ xuống Taskbar.
 - **Tự động lưu & khôi phục phiên xem**: lưu kích thước lưới, đúng từng ô camera, chất lượng luồng, chế độ tiết kiệm CPU và trạng thái phóng to cửa sổ. Khi mở lại, giữ nguyên y hệt và **chỉ tự thay** ô có đầu ghi tắt hoặc kênh offline.
+- **Tự bật xem khi mở máy**: tùy chọn checkbox **Tự bật xem khi mở máy** đăng ký khởi động cùng Windows 7–11 qua `HKCU\...\Run` (không cần quyền Admin), tự cập nhật lại đường dẫn nếu di chuyển thư mục app, tự đợi mạng LAN và khôi phục/phát lưới camera ngay khi vào màn hình.
 - **Xác nhận an toàn**: mọi thao tác sửa, xóa, ghi tên/OSD lên đầu ghi hoặc dừng ô đang ghi hình MP4 đều hỏi xác nhận trước.
 - **Chống mở trùng cửa sổ (Single-Instance)**: mở lại app khi đang chạy sẽ tự đưa cửa sổ cũ lên trước.
 

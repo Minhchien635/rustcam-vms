@@ -116,6 +116,7 @@ const ID_LIVE_MAXIMIZE: usize = 1114;
 const ID_LIVE_CLOSE_TILE: usize = 1115;
 const ID_LIVE_DEVICE_COMBO: usize = 1116;
 const ID_LIVE_LAYOUT_AUTO: usize = 1117;
+const ID_LIVE_AUTO_START: usize = 1118;
 
 const ID_MGR_DEV_LIST: usize = 1201;
 const ID_MGR_ADD_NVR: usize = 1202;
@@ -574,6 +575,7 @@ struct Controls {
     lbl_stream: HWND,
     cmb_stream: HWND,
     chk_low_cpu: HWND,
+    chk_auto_start: HWND,
     btn_layout_1: HWND,
     btn_layout_4: HWND,
     btn_layout_9: HWND,
@@ -706,6 +708,7 @@ struct AppState {
     initial_login_prompts_done: bool,
     session_saved_on_close: bool,
     sessions_shut_down: bool,
+    launched_at: Instant,
     is_fullscreen: bool,
     fullscreen_entered_at: Option<Instant>,
     fs_mouse_active_at: Option<Instant>,
@@ -1065,7 +1068,15 @@ pub fn run() -> Result<(), String> {
             font_normal: font_normal.0,
             font_bold: font_bold.0,
         });
-        let (config, cfg_load_warning) = AppConfig::load_with_warning();
+        let (mut config, cfg_load_warning) = AppConfig::load_with_warning();
+        let launched_via_autostart = camera_app::autostart::is_launched_via_autostart();
+        if config.auto_start_on_boot {
+            let _ = camera_app::autostart::set_autostart_enabled(true);
+        } else if camera_app::autostart::is_autostart_registered() {
+            config.auto_start_on_boot = true;
+            let _ = config.save();
+            let _ = camera_app::autostart::set_autostart_enabled(true);
+        }
         let saved_session = config.view_session.clone();
         let (
             init_layout,
@@ -1098,6 +1109,8 @@ pub fn run() -> Result<(), String> {
                 .collect();
             let has_pending = pending.iter().any(|k| k.is_some());
             let pend_max = s.maximized_slot.filter(|&m| m < max_cnt);
+            let force_boot_autoplay =
+                !has_pending && (launched_via_autostart || config.auto_start_on_boot);
             (
                 layout,
                 sel,
@@ -1107,7 +1120,7 @@ pub fn run() -> Result<(), String> {
                 pending,
                 pend_max,
                 has_pending,
-                true,
+                !force_boot_autoplay,
                 s.window_maximized,
             )
         } else {
@@ -1197,6 +1210,7 @@ pub fn run() -> Result<(), String> {
                 initial_login_prompts_done: false,
                 session_saved_on_close: false,
                 sessions_shut_down: false,
+                launched_at: Instant::now(),
                 is_fullscreen: false,
                 fullscreen_entered_at: None,
                 fs_mouse_active_at: None,
@@ -1230,12 +1244,28 @@ pub fn run() -> Result<(), String> {
                 WPARAM(if low_cpu_on { BST_CHECKED } else { BST_UNCHECKED }),
                 LPARAM(0),
             );
+            SendMessageW(
+                app.controls.chk_auto_start,
+                BM_SETCHECK,
+                WPARAM(if app.config.auto_start_on_boot {
+                    BST_CHECKED
+                } else {
+                    BST_UNCHECKED
+                }),
+                LPARAM(0),
+            );
             app.refresh_auto_grid_measurement(!has_saved_session);
             app.sync_layout_buttons_ui();
             app.layout_controls();
             let snap_dir = resolve_storage_dir(&app.config.snapshots_dir);
             let rec_dir = resolve_storage_dir(&app.config.recordings_dir);
             let hwnd_tip = create_tooltip_window(hwnd_main, hinst);
+            add_button_tooltip(
+                hwnd_tip,
+                hwnd_main,
+                app.controls.chk_auto_start,
+                "Tự động mở RustCam VMS khi khởi động Windows và phát ngay các kênh camera.",
+            );
             add_button_tooltip(
                 hwnd_tip,
                 hwnd_main,
@@ -1314,7 +1344,7 @@ pub fn run() -> Result<(), String> {
 
         SetTimer(hwnd_main, TIMER_POLL_STATUS, 35000, None);
         SetTimer(hwnd_main, TIMER_REPAINT_THROTTLE, 15, None);
-        SetTimer(hwnd_main, TIMER_IDLE_CHECK, 5000, None);
+        SetTimer(hwnd_main, TIMER_IDLE_CHECK, 3000, None);
 
         ShowWindow(
             hwnd_main,
@@ -1589,6 +1619,16 @@ unsafe fn create_all_controls(
         ID_LIVE_LOW_CPU,
         font_normal,
     );
+    let chk_auto_start = mk_ctrl(
+        hwnd,
+        hinst,
+        "BUTTON",
+        "Tự bật xem khi mở máy",
+        BS_AUTOCHECKBOX as u32 | WS_TABSTOP.0,
+        0,
+        ID_LIVE_AUTO_START,
+        font_normal,
+    );
     let btn_layout_1 = mk_btn(hwnd, hinst, "1×1", ID_LIVE_LAYOUT_1, font_normal);
     let btn_layout_4 = mk_btn(hwnd, hinst, "2×2", ID_LIVE_LAYOUT_4, font_bold);
     let btn_layout_9 = mk_btn(hwnd, hinst, "3×3", ID_LIVE_LAYOUT_9, font_normal);
@@ -1801,6 +1841,7 @@ unsafe fn create_all_controls(
         lbl_stream,
         cmb_stream,
         chk_low_cpu,
+        chk_auto_start,
         btn_layout_1,
         btn_layout_4,
         btn_layout_9,
@@ -1922,7 +1963,8 @@ impl AppState {
         mv(c.edt_search, 10, top_y + 72, side_w - 12, 24);
         mv(c.lbl_stream, 10, top_y + 102, 140, 18);
         mv(c.cmb_stream, 10, top_y + 122, side_w - 12, 120);
-        mv(c.chk_low_cpu, 10, top_y + 152, side_w - 12, 22);
+        mv(c.chk_low_cpu, 10, top_y + 150, side_w - 12, 20);
+        mv(c.chk_auto_start, 10, top_y + 172, side_w - 12, 20);
 
         let row_w = side_w - 12;
         let has_extra_preset = !matches!(self.auto_measured_grid, (1, 1) | (2, 2) | (3, 3) | (4, 4));
@@ -1930,11 +1972,11 @@ impl AppState {
             let gap = 3;
             let lbw = (row_w - gap * 4) / 5;
             let last_w = row_w - (lbw + gap) * 4;
-            mv(c.btn_layout_1, 10, top_y + 180, lbw, 26);
-            mv(c.btn_layout_4, 10 + lbw + gap, top_y + 180, lbw, 26);
-            mv(c.btn_layout_9, 10 + (lbw + gap) * 2, top_y + 180, lbw, 26);
-            mv(c.btn_layout_16, 10 + (lbw + gap) * 3, top_y + 180, lbw, 26);
-            mv(c.btn_layout_auto, 10 + (lbw + gap) * 4, top_y + 180, last_w, 26);
+            mv(c.btn_layout_1, 10, top_y + 198, lbw, 26);
+            mv(c.btn_layout_4, 10 + lbw + gap, top_y + 198, lbw, 26);
+            mv(c.btn_layout_9, 10 + (lbw + gap) * 2, top_y + 198, lbw, 26);
+            mv(c.btn_layout_16, 10 + (lbw + gap) * 3, top_y + 198, lbw, 26);
+            mv(c.btn_layout_auto, 10 + (lbw + gap) * 4, top_y + 198, last_w, 26);
             show(
                 c.btn_layout_auto,
                 self.active_tab == ActiveTab::LiveView && !self.is_fullscreen,
@@ -1943,18 +1985,18 @@ impl AppState {
             let gap = 4;
             let lbw = (row_w - gap * 3) / 4;
             let last_w = row_w - (lbw + gap) * 3;
-            mv(c.btn_layout_1, 10, top_y + 180, lbw, 26);
-            mv(c.btn_layout_4, 10 + lbw + gap, top_y + 180, lbw, 26);
-            mv(c.btn_layout_9, 10 + (lbw + gap) * 2, top_y + 180, lbw, 26);
-            mv(c.btn_layout_16, 10 + (lbw + gap) * 3, top_y + 180, last_w, 26);
+            mv(c.btn_layout_1, 10, top_y + 198, lbw, 26);
+            mv(c.btn_layout_4, 10 + lbw + gap, top_y + 198, lbw, 26);
+            mv(c.btn_layout_9, 10 + (lbw + gap) * 2, top_y + 198, lbw, 26);
+            mv(c.btn_layout_16, 10 + (lbw + gap) * 3, top_y + 198, last_w, 26);
             show(c.btn_layout_auto, false);
         }
 
         let play_w = 134;
         let stop_w = side_w - 12 - play_w - 6;
-        mv(c.btn_play_grid, 10, top_y + 212, play_w, 26);
-        mv(c.btn_stop_all, 10 + play_w + 6, top_y + 212, stop_w, 26);
-        mv(c.lv_cameras, 10, top_y + 244, side_w - 12, (body_h - 246).max(80));
+        mv(c.btn_play_grid, 10, top_y + 230, play_w, 26);
+        mv(c.btn_stop_all, 10 + play_w + 6, top_y + 230, stop_w, 26);
+        mv(c.lv_cameras, 10, top_y + 262, side_w - 12, (body_h - 264).max(80));
 
         let vx = side_w + 8;
         let vw = (cw - vx - 10).max(200);
@@ -2054,6 +2096,7 @@ impl AppState {
         for h in [
             c.lbl_device_filter, c.cmb_device_filter,
             c.lbl_search, c.edt_search, c.lbl_stream, c.cmb_stream, c.chk_low_cpu,
+            c.chk_auto_start,
             c.btn_layout_1, c.btn_layout_4, c.btn_layout_9, c.btn_layout_16,
             c.btn_play_grid, c.btn_stop_all, c.lv_cameras,
             c.btn_snap, c.btn_rec, c.btn_toggle_hd, c.btn_maximize, c.btn_close_tile,
@@ -2323,10 +2366,14 @@ impl AppState {
                                 .entry(device_id.clone())
                                 .and_modify(|c| *c = c.saturating_add(1))
                                 .or_insert(1);
-                            let wait_s = match *fails {
-                                1 => 15u64,
-                                2 => 30,
-                                3 => 60,
+                            let boot_grace = self.launched_at.elapsed() < Duration::from_secs(60);
+                            let wait_s = match (*fails, boot_grace) {
+                                (1, true) => 4u64,
+                                (2, true) => 8,
+                                (1, false) => 15,
+                                (2, false) => 30,
+                                (3, _) => 30,
+                                (4, _) => 60,
                                 _ => 120,
                             };
                             self.device_sync_retry_at
@@ -3965,7 +4012,7 @@ impl AppState {
                 c.lbl_brand, c.btn_tab_live, c.btn_tab_pb, c.btn_tab_mgr, c.btn_tab_sys, c.btn_tab_media,
                 c.lbl_top_status, c.btn_refresh, c.btn_fullscreen, c.btn_about, c.lbl_status_bar,
                 c.lbl_device_filter, c.cmb_device_filter, c.lbl_search, c.edt_search,
-                c.lbl_stream, c.cmb_stream, c.chk_low_cpu,
+                c.lbl_stream, c.cmb_stream, c.chk_low_cpu, c.chk_auto_start,
                 c.btn_layout_1, c.btn_layout_4, c.btn_layout_9, c.btn_layout_16,
                 c.btn_layout_auto,
                 c.btn_play_grid, c.btn_stop_all, c.lv_cameras,
@@ -5248,6 +5295,44 @@ unsafe fn handle_command(hwnd_main: HWND, id: usize, notif: u32) {
                     "Đã tắt chế độ tiết kiệm CPU (mở lại làm mịn hình & Auto HD cho lưới 2×2 trên máy khá)."
                 });
             });
+        }
+        ID_LIVE_AUTO_START => {
+            let err_msg = with_app(|app| {
+                let checked =
+                    SendMessageW(app.controls.chk_auto_start, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
+                        == BST_CHECKED as isize;
+                match camera_app::autostart::set_autostart_enabled(checked) {
+                    Ok(()) => {
+                        app.config.auto_start_on_boot = checked;
+                        let _ = app.config.save();
+                        app.set_status(if checked {
+                            "Đã bật tự động mở ứng dụng và phát camera khi khởi động Windows."
+                        } else {
+                            "Đã tắt tự động mở ứng dụng khi khởi động Windows."
+                        });
+                        None
+                    }
+                    Err(err) => {
+                        SendMessageW(
+                            app.controls.chk_auto_start,
+                            BM_SETCHECK,
+                            WPARAM(if checked { BST_UNCHECKED } else { BST_CHECKED }),
+                            LPARAM(0),
+                        );
+                        app.set_status(&err);
+                        Some(err)
+                    }
+                }
+            })
+            .flatten();
+            if let Some(err) = err_msg {
+                msg_box(
+                    hwnd_main,
+                    "Lỗi cấu hình khởi động cùng Windows",
+                    &err,
+                    MB_ICONERROR,
+                );
+            }
         }
         ID_LIVE_LAYOUT_1 => {
             with_app(|app| app.set_layout(GridLayout::OneByOne));
