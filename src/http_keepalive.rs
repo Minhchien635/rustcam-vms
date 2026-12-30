@@ -371,6 +371,19 @@ pub fn send_http_keepalive(
     }
 }
 
+/// Immediately shuts down and clears all idle pooled HTTP Keep-Alive sockets so DVRs
+/// release their HTTP worker threads on app exit or idle suspend.
+pub fn close_all_pooled_connections() {
+    if let Some(mtx) = HTTP_CONN_POOL.get() {
+        let mut map = mtx.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut list) in map.drain() {
+            for conn in list.drain(..) {
+                let _ = conn.stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,5 +452,34 @@ mod tests {
         assert_eq!(accepts.load(Ordering::SeqCst), 2, "expected transparent reconnect on req 3");
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn test_close_all_pooled_connections_clears_pool() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf);
+            let _ = sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+            );
+            let _ = sock.read(&mut buf);
+        });
+
+        let req = format!(
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        let (status, _, body) =
+            send_http_keepalive("127.0.0.1", port, &req, &[], Duration::from_secs(2), "/ping")
+                .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"ok");
+
+        close_all_pooled_connections();
+        let key = pool_key("127.0.0.1", port);
+        assert!(take_pooled_conn(&key).is_none(), "pool should be empty after close_all");
+        let _ = srv.join();
     }
 }

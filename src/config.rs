@@ -501,8 +501,17 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
+        Self::load_with_warning().0
+    }
+
+    pub fn load_with_warning() -> (Self, Option<String>) {
         let path = Self::config_path();
-        if let Ok(data) = fs::read_to_string(&path) {
+        Self::load_from_path_with_warning(&path)
+    }
+
+    pub fn load_from_path_with_warning(path: &Path) -> (Self, Option<String>) {
+        let mut warning = None;
+        if let Ok(data) = fs::read_to_string(path) {
             let cleaned = data.trim_start_matches('\u{feff}');
             if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(cleaned) {
                 let mut needs_save = false;
@@ -514,14 +523,29 @@ impl AppConfig {
                     needs_save = true;
                 }
                 if needs_save {
-                    let _ = cfg.save_to(&path);
+                    let _ = cfg.save_to(path);
                 }
-                return cfg;
+                return (cfg, None);
+            }
+            if !cleaned.trim().is_empty() {
+                let bak_name = format!(
+                    "corrupt_{}.bak",
+                    chrono::Local::now().format("%Y%m%d_%H%M%S")
+                );
+                let bak_path = path.with_extension(&bak_name);
+                let _ = fs::copy(path, &bak_path);
+                let display_name = bak_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or(bak_name);
+                warning = Some(format!(
+                    "File cấu hình bị lỗi cú pháp — đã sao lưu bản cũ sang '{display_name}' và khởi tạo cấu hình mặc định."
+                ));
             }
         }
         let default_cfg = Self::default();
-        let _ = default_cfg.save_to(&path);
-        default_cfg
+        let _ = default_cfg.save_to(path);
+        (default_cfg, warning)
     }
 
     /// Decrypts `enc1:` / legacy `dpapi:` passwords into memory and returns `true` if the file
@@ -607,7 +631,14 @@ impl AppConfig {
         }
         let json = serde_json::to_string_pretty(&to_save)
             .map_err(|e| format!("Không thể serialize cấu hình: {e}"))?;
-        fs::write(path, json).map_err(|e| format!("Không thể ghi file cấu hình: {e}"))
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &json).is_ok() {
+            if fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+        fs::write(path, &json).map_err(|e| format!("Không thể ghi file cấu hình: {e}"))
     }
 }
 
@@ -996,5 +1027,35 @@ mod tests {
         assert_eq!(onvif.effective_max_rtsp_streams(None), 12);
         onvif.max_rtsp_streams = Some(64);
         assert_eq!(onvif.effective_max_rtsp_streams(None), 16);
+    }
+
+    #[test]
+    fn test_corrupt_config_creates_backup_and_recovers() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcam_corrupt_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+        let cfg_path = tmp_dir.join("cameras_config.json");
+        fs::write(&cfg_path, "{ broken json !!!").unwrap();
+
+        let (recovered, warning) = AppConfig::load_from_path_with_warning(&cfg_path);
+        assert!(warning.is_some());
+        assert_eq!(recovered.schema_version, 5);
+        assert!(recovered.devices.is_empty());
+
+        let has_bak = fs::read_dir(&tmp_dir)
+            .unwrap()
+            .flatten()
+            .any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("cameras_config.corrupt_") && name.ends_with(".bak")
+            });
+        assert!(has_bak, "expected corrupt config backup file");
+
+        let reloaded_json = fs::read_to_string(&cfg_path).unwrap();
+        let _: AppConfig = serde_json::from_str(&reloaded_json).expect("valid recovered json");
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -33,7 +33,7 @@ Phần mềm **Xem & Quản Lí Camera Đa Hãng** viết hoàn toàn bằng **R
 
 ### Xem trực tiếp
 - Chọn lọc theo **Đầu ghi / Nhóm**, tìm kiếm theo tên camera.
-- Chế độ **Chất lượng luồng** mặc định `Tự động (Auto)`: lưới `≥ 2×2` dùng **Sub-stream** (nhẹ tải); khi phóng to `1×1` hoặc nhấp đúp 1 ô tự chuyển lên **Main-stream (HD)**.
+- Chế độ **Chất lượng luồng** mặc định `Tự động (Auto)`: dùng **Main-stream (HD)** ở `1×1` và `2×2` (trên máy cấu hình khá, tắt Tiết kiệm CPU); tự chuyển về **Sub-stream (SD)** trên máy yếu hoặc lưới `≥ 3×3`. Hỗ trợ **DPI Aware** sắc nét 1:1 trên màn hình 125%/150% và nội suy làm mịn `HALFTONE` theo cấu hình máy.
 - Nút lưới tự đo tối ưu theo màn hình và cấu hình máy (nằm gọn trên 1 hàng cùng `1×1`, `2×2`, `3×3`, `4×4`).
 - Hỗ trợ **Chụp ảnh PNG** và **Ghi hình MP4** trực tiếp từng ô.
 
@@ -49,6 +49,7 @@ Phần mềm **Xem & Quản Lí Camera Đa Hãng** viết hoàn toàn bằng **R
 | `F5` | Đồng bộ / làm mới lại danh sách đầu ghi |
 | `F11` | Bật / tắt **Toàn màn hình** (chỉ hiển thị lưới camera) |
 | `ESC` | Thoát chế độ Toàn màn hình |
+| `Di chuột / Chuột phải` | Ở Toàn màn hình: hiện nút nổi **✕ Thoát toàn màn hình** ở cạnh trên hoặc mở menu chuột phải (Thoát, Phóng to, HD/SD, Chụp ảnh, Ghi hình, Đóng ô) |
 | `Nhấp đúp ô video` | Phóng to 1 kênh Full HD / Thu nhỏ về lưới cũ |
 
 ---

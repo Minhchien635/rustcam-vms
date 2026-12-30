@@ -313,3 +313,12 @@ pub fn build_playback_rtsp_url(
         ),
     }
 }
+
+pub fn logout_device(dev: &NvrDeviceConfig, protocol: Option<DeviceProtocol>) {
+    if resolve_protocol(dev, protocol) == DeviceProtocol::TvtNvms9000 {
+        if let Ok(client) = NvmsClient::new(&dev.host, dev.http_port, &dev.username, &dev.password)
+        {
+            client.logout();
+        }
+    }
+}

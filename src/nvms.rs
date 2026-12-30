@@ -299,6 +299,30 @@ impl NvmsClient {
         Ok(user_id)
     }
 
+    pub fn logout(&self) {
+        let addr_str = format!("{}:{}", self.host, self.http_port);
+        let body_bytes = EMPTY_REQUEST_XML.as_bytes();
+        let req = format!(
+            "POST /doLogout HTTP/1.1\r\n\
+             Host: {addr_str}\r\n\
+             Authorization: {}\r\n\
+             Content-Type: text/xml; charset=utf-8\r\n\
+             Content-Length: {}\r\n\
+             User-Agent: RustCamVMS/1.0\r\n\
+             Connection: close\r\n\r\n",
+            self.auth_header,
+            body_bytes.len()
+        );
+        let _ = send_http_keepalive(
+            &self.host,
+            self.http_port,
+            &req,
+            body_bytes,
+            Duration::from_millis(700),
+            "/doLogout",
+        );
+    }
+
     pub fn fetch_full_state(&self, rtsp_port_override: Option<u16>) -> Result<NvrFullState, String> {
         let user_id = self.login()?;
         let mut info = DeviceSystemInfo {

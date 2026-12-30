@@ -833,6 +833,15 @@ fn nv12_to_bgra_scaled(
     let needed = out_w * out_h * 4;
     let mut bgra = acquire_pooled_bgra(pool, needed);
 
+    // Select ITU-R BT.709 matrix for HD (>= 720p) and BT.601 for SD (< 720p)
+    // so colors match hardware/browser playback accurately.
+    let is_hd_bt709 = disp_h >= 720 || coded_h >= 720;
+    let (c_rv, c_gu, c_gv, c_bu) = if is_hd_bt709 {
+        (459i32, -55i32, -136i32, 541i32)
+    } else {
+        (409i32, -100i32, -208i32, 516i32)
+    };
+
     if scale == 1 {
         let sx_end = cx + out_w;
         let uv_end = ((cx + out_w.saturating_sub(1)) & !1) + 2;
@@ -853,9 +862,9 @@ fn nv12_to_bgra_scaled(
                     let sx = cx + ix * 2;
                     let u_val = uv_slice[sx] as i32 - 128;
                     let v_val = uv_slice[sx + 1] as i32 - 128;
-                    let r_uv = 409 * v_val + 128;
-                    let g_uv = -100 * u_val - 208 * v_val + 128;
-                    let b_uv = 516 * u_val + 128;
+                    let r_uv = c_rv * v_val + 128;
+                    let g_uv = c_gu * u_val + c_gv * v_val + 128;
+                    let b_uv = c_bu * u_val + 128;
 
                     yuv_to_bgra_pixel(&mut dst_pair[0..4], y_slice[sx] as i32, r_uv, g_uv, b_uv);
                     yuv_to_bgra_pixel(
@@ -875,9 +884,9 @@ fn nv12_to_bgra_scaled(
                     yuv_to_bgra_pixel(
                         &mut dst_slice[x * 4..x * 4 + 4],
                         y_slice[sx] as i32,
-                        409 * v_val + 128,
-                        -100 * u_val - 208 * v_val + 128,
-                        516 * u_val + 128,
+                        c_rv * v_val + 128,
+                        c_gu * u_val + c_gv * v_val + 128,
+                        c_bu * u_val + 128,
                     );
                 }
             } else {
@@ -889,9 +898,9 @@ fn nv12_to_bgra_scaled(
                     yuv_to_bgra_pixel(
                         dst_px,
                         y_slice[sx] as i32,
-                        409 * v_val + 128,
-                        -100 * u_val - 208 * v_val + 128,
-                        516 * u_val + 128,
+                        c_rv * v_val + 128,
+                        c_gu * u_val + c_gv * v_val + 128,
+                        c_bu * u_val + 128,
                     );
                 }
             }
@@ -915,59 +924,82 @@ fn nv12_to_bgra_scaled(
 
             for (ox, dst_px) in dst_slice.chunks_exact_mut(4).enumerate() {
                 let sx = cx + ox * 2;
-                let y_avg = ((y0[sx] as i32
+                let y_avg = (y0[sx] as i32
                     + y0[sx + 1] as i32
                     + y1[sx] as i32
                     + y1[sx + 1] as i32
                     + 2)
-                    >> 2) as i32;
+                    >> 2;
                 let uv_base = sx & !1;
                 let u_val = uv[uv_base] as i32 - 128;
                 let v_val = uv[uv_base + 1] as i32 - 128;
                 yuv_to_bgra_pixel(
                     dst_px,
                     y_avg,
-                    409 * v_val + 128,
-                    -100 * u_val - 208 * v_val + 128,
-                    516 * u_val + 128,
+                    c_rv * v_val + 128,
+                    c_gu * u_val + c_gv * v_val + 128,
+                    c_bu * u_val + 128,
                 );
             }
         }
     } else {
-        // scale == 4 (quarter resolution, e.g. 1920x1080 -> 480x270)
+        // scale == 4 (quarter resolution, e.g. 1920x1080 -> 480x270) with 4-row box filtering
         let sx_end = cx + out_w * 4;
         let uv_end = ((cx + (out_w * 4).saturating_sub(1)) & !1) + 2;
         for oy in 0..out_h {
             let sy = cy + oy * 4;
             let src_y0 = sy * stride;
+            let src_y1 = (sy + 1) * stride;
             let src_y2 = (sy + 2) * stride;
-            let src_uv = uv_plane_offset + ((sy + 1) / 2) * stride;
-            if src_y2 + sx_end > data.len() || src_uv + uv_end > data.len() {
+            let src_y3 = (sy + 3) * stride;
+            let src_uv0 = uv_plane_offset + (sy / 2) * stride;
+            let src_uv1 = uv_plane_offset + (sy / 2 + 1) * stride;
+            if src_y3 + sx_end > data.len() || src_uv1 + uv_end > data.len() {
                 break;
             }
             let y0 = &data[src_y0..src_y0 + sx_end];
+            let y1 = &data[src_y1..src_y1 + sx_end];
             let y2 = &data[src_y2..src_y2 + sx_end];
-            let uv = &data[src_uv..src_uv + uv_end];
+            let y3 = &data[src_y3..src_y3 + sx_end];
+            let uv0 = &data[src_uv0..src_uv0 + uv_end];
+            let uv1 = &data[src_uv1..src_uv1 + uv_end];
             let dst_row = oy * out_w * 4;
             let dst_slice = &mut bgra[dst_row..dst_row + out_w * 4];
 
             for (ox, dst_px) in dst_slice.chunks_exact_mut(4).enumerate() {
                 let sx = cx + ox * 4;
-                let y_avg = ((y0[sx] as i32
+                let y_avg = (y0[sx] as i32
                     + y0[sx + 2] as i32
+                    + y1[sx + 1] as i32
+                    + y1[sx + 3] as i32
                     + y2[sx] as i32
                     + y2[sx + 2] as i32
+                    + y3[sx + 1] as i32
+                    + y3[sx + 3] as i32
+                    + 4)
+                    >> 3;
+                let uv_base0 = sx & !1;
+                let uv_base1 = (sx + 2) & !1;
+                let u_val = ((uv0[uv_base0] as i32
+                    + uv0[uv_base1] as i32
+                    + uv1[uv_base0] as i32
+                    + uv1[uv_base1] as i32
                     + 2)
-                    >> 2) as i32;
-                let uv_base = (sx + 1) & !1;
-                let u_val = uv[uv_base] as i32 - 128;
-                let v_val = uv[uv_base + 1] as i32 - 128;
+                    >> 2)
+                    - 128;
+                let v_val = ((uv0[uv_base0 + 1] as i32
+                    + uv0[uv_base1 + 1] as i32
+                    + uv1[uv_base0 + 1] as i32
+                    + uv1[uv_base1 + 1] as i32
+                    + 2)
+                    >> 2)
+                    - 128;
                 yuv_to_bgra_pixel(
                     dst_px,
                     y_avg,
-                    409 * v_val + 128,
-                    -100 * u_val - 208 * v_val + 128,
-                    516 * u_val + 128,
+                    c_rv * v_val + 128,
+                    c_gu * u_val + c_gv * v_val + 128,
+                    c_bu * u_val + 128,
                 );
             }
         }

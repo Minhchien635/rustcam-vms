@@ -543,7 +543,7 @@ impl RtspClient {
             return Err(format!("RTSP PLAY thất bại: {}", play_resp.status_line));
         }
 
-        let _ = client.stream.set_read_timeout(Some(Duration::from_millis(2000)));
+        let _ = client.stream.set_read_timeout(Some(Duration::from_millis(250)));
         client.last_keepalive = Instant::now();
         Ok(client)
     }
@@ -587,8 +587,23 @@ impl RtspClient {
         if !self.session_id.is_empty() {
             let sid = self.session_id.clone();
             let base = self.control_base.clone();
-            let _ = self.send_rtsp_request_no_wait("TEARDOWN", &base, &[("Session", &sid)]);
+            let _ = self.send_rtsp_request_no_wait(
+                "TEARDOWN",
+                &base,
+                &[("Session", &sid), ("Connection", "close")],
+            );
             self.session_id.clear();
+            let _ = self.stream.inner.shutdown(std::net::Shutdown::Write);
+            let _ = self.stream.set_read_timeout(Some(Duration::from_millis(40)));
+            let mut drain_buf = [0u8; 4096];
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(75) {
+                match self.stream.inner.read(&mut drain_buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            let _ = self.stream.inner.shutdown(std::net::Shutdown::Both);
         }
     }
 
@@ -1996,5 +2011,58 @@ mod tests {
         let frame = client.read_next_frame().unwrap().expect("RTP frame in same TCP chunk");
         assert!(frame.is_keyframe);
         assert_eq!(frame.rtp_timestamp, 9000);
+    }
+
+    #[test]
+    fn test_teardown_sends_request_and_closes_cleanly() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_tcp = TcpStream::connect(addr).unwrap();
+        let (mut server_tcp, _) = listener.accept().unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            let n = server_tcp.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = server_tcp.write_all(b"RTSP/1.0 200 OK\r\nCSeq: 4\r\n\r\n");
+            req
+        });
+
+        let mut client = RtspClient {
+            stream: RtspSocket::new(client_tcp),
+            rtp_pkt_buf: Vec::with_capacity(256),
+            cseq: 3,
+            session_id: "98765".to_string(),
+            control_base: "rtsp://127.0.0.1/live".to_string(),
+            auth: AuthState::None,
+            last_keepalive: Instant::now(),
+            codec: VideoCodec::H264,
+            vps: None,
+            sps: None,
+            pps: None,
+            video_pt: Some(96),
+            current_au: Vec::new(),
+            current_au_ts: None,
+            current_au_raw_bytes: 0,
+            current_au_has_idr: false,
+            current_au_has_vps: false,
+            current_au_has_sps: false,
+            current_au_has_pps: false,
+            fu_buf: Vec::new(),
+            fu_active: false,
+            sent_first_param_sets: false,
+            drop_all_non_ref: false,
+            last_rtp_seq: None,
+            awaiting_idr_after_loss: false,
+            rtp_seq_gaps: 0,
+            pending_frames: VecDeque::new(),
+        };
+
+        client.teardown();
+        assert!(client.session_id.is_empty());
+        let received = srv.join().unwrap();
+        assert!(received.starts_with("TEARDOWN rtsp://127.0.0.1/live RTSP/1.0"));
+        assert!(received.contains("Session: 98765"));
+        assert!(received.contains("Connection: close"));
     }
 }

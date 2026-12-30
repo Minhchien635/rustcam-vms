@@ -178,7 +178,7 @@ impl PlaybackWorkerHandle {
                     }
                     Ok(None) => {
                         empty_reads += 1;
-                        if total_decoded > 0 && empty_reads >= 2 {
+                        if total_decoded > 0 && empty_reads >= 16 {
                             finish_with_status(&shared_t, PlaybackStatus::Finished, &on_update);
                             break;
                         }
@@ -374,6 +374,10 @@ impl PlaybackWorkerHandle {
     pub fn stop_async(mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         self.join_handle.take();
+    }
+
+    pub fn signal_stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
     }
 
     pub fn stop_and_join(&mut self) {

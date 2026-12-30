@@ -245,7 +245,7 @@ impl StreamWorkerHandle {
                         }
                         Ok(None) => {
                             idle_timeouts = idle_timeouts.saturating_add(1);
-                            if idle_timeouts >= 6 {
+                            if idle_timeouts >= 48 {
                                 if let Ok(mut s) = shared_t.lock() {
                                     s.status = StreamStatus::Error(
                                         "Luồng RTSP không phản hồi dữ liệu.".to_string(),
@@ -506,6 +506,11 @@ impl StreamWorkerHandle {
         }
     }
 
+    pub fn take_join_handle_for_stop(&mut self) -> Option<JoinHandle<()>> {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.join_handle.take()
+    }
+
     pub fn set_low_cpu(&self, enabled: bool) {
         self.low_cpu_flag.store(enabled, Ordering::Relaxed);
     }
@@ -554,7 +559,7 @@ fn sync_recorder_stop(
 }
 
 fn sleep_interruptible(stop: &AtomicBool, duration: Duration) {
-    let step = Duration::from_millis(100);
+    let step = Duration::from_millis(40);
     let mut elapsed = Duration::ZERO;
     while elapsed < duration && !stop.load(Ordering::Relaxed) {
         thread::sleep(step);

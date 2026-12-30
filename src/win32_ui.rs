@@ -28,13 +28,13 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POI
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FrameRect,
-    GetMonitorInfoW, InvalidateRect, MonitorFromWindow, SelectObject, SetBkColor, SetBkMode,
-    SetBrushOrgEx, SetStretchBltMode, SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB,
+    GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC,
+    SelectObject, SetBkColor, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor,
+    StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLIP_DEFAULT_PRECIS, COLORONCOLOR, DEFAULT_CHARSET, DEFAULT_QUALITY, DIB_RGB_COLORS,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK,
-    FF_DONTCARE, FW_BOLD, FW_NORMAL, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    FF_DONTCARE, FW_BOLD, FW_NORMAL, HALFTONE, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, LOGPIXELSX,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -54,23 +54,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    FindWindowW, GetClientRect, GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect,
-    GetWindowTextW, IsIconic, IsZoomed, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer,
-    SetWindowLongW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, BM_GETCHECK,
-    BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT,
-    CB_SETCURSEL, CBS_DROPDOWNLIST, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    ES_AUTOHSCROLL, ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWL_STYLE, GWL_USERDATA, HWND_TOP,
-    IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION,
-    MB_ICONWARNING, MB_YESNO, MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
+    AdjustWindowRectEx, AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos,
+    GetMessageW, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextW, IsIconic,
+    IsZoomed, LoadCursorW, LoadIconW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos,
+    SetWindowTextW, ShowWindow, TrackPopupMenu, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
+    BS_AUTOCHECKBOX, BS_PUSHBUTTON, CB_ADDSTRING, CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL,
+    CBS_DROPDOWNLIST, CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, ES_AUTOHSCROLL,
+    ES_MULTILINE, ES_PASSWORD, ES_READONLY, GWL_STYLE, GWL_USERDATA, HWND_TOP, IDC_ARROW, IDYES,
+    MB_DEFBUTTON2, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_ICONWARNING, MB_YESNO,
+    MF_SEPARATOR, MF_STRING, MINMAXINFO, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED,
     SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SET_WINDOW_POS_FLAGS,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_COMMAND,
     WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_NOTIFY, WM_PAINT, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_NOTIFY, WM_PAINT, WM_RBUTTONUP,
+    WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_MAXIMIZE, WS_OVERLAPPEDWINDOW, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 
 // Custom messages
@@ -201,6 +202,44 @@ fn set_hwnd_text_if_changed(hwnd: HWND, text: &str) {
     }
 }
 
+static SYSTEM_DPI: OnceLock<i32> = OnceLock::new();
+
+fn sys_dpi() -> i32 {
+    *SYSTEM_DPI.get_or_init(|| unsafe {
+        let hdc = GetDC(HWND(0));
+        let dpi = if hdc.0 != 0 {
+            let d = GetDeviceCaps(hdc, LOGPIXELSX);
+            let _ = ReleaseDC(HWND(0), hdc);
+            d
+        } else {
+            96
+        };
+        if dpi >= 96 { dpi.min(288) } else { 96 }
+    })
+}
+
+#[inline]
+fn dp(px: i32) -> i32 {
+    let dpi = sys_dpi();
+    if dpi == 96 {
+        px
+    } else if px >= 0 {
+        (px * dpi + 48) / 96
+    } else {
+        -(((-px) * dpi + 48) / 96)
+    }
+}
+
+#[inline]
+fn to_logical(phys: i32) -> i32 {
+    let dpi = sys_dpi();
+    if dpi == 96 {
+        phys
+    } else {
+        (phys * 96 + dpi / 2) / dpi
+    }
+}
+
 fn resolve_storage_dir(dir_str: &str) -> PathBuf {
     let p = Path::new(dir_str);
     if p.is_absolute() {
@@ -258,7 +297,12 @@ unsafe fn create_tooltip_window(owner: HWND, hinst: HINSTANCE) -> HWND {
             0,
             SET_WINDOW_POS_FLAGS(0x0002 | 0x0001 | 0x0010), // SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
         );
-        SendMessageW(tip, 0x0418 /* TTM_SETMAXTIPWIDTH */, WPARAM(0), LPARAM(520));
+        SendMessageW(
+            tip,
+            0x0418, // TTM_SETMAXTIPWIDTH
+            WPARAM(0),
+            LPARAM(dp(520) as isize),
+        );
         SendMessageW(tip, 0x0403 /* TTM_SETDELAYTIME */, WPARAM(2 /* TTDT_AUTOPOP */), LPARAM(15000));
         SendMessageW(tip, 0x0403 /* TTM_SETDELAYTIME */, WPARAM(3 /* TTDT_INITIAL */), LPARAM(250));
     }
@@ -380,9 +424,12 @@ enum StreamProfile {
 }
 
 impl StreamProfile {
-    fn use_main(self, layout: GridLayout) -> bool {
+    fn use_main(self, layout: GridLayout, allow_quad_hd: bool) -> bool {
         match self {
-            Self::Auto => matches!(layout, GridLayout::OneByOne),
+            Self::Auto => {
+                matches!(layout, GridLayout::OneByOne)
+                    || (allow_quad_hd && layout.count() <= 4)
+            }
             Self::Main => true,
             Self::Sub => false,
         }
@@ -473,15 +520,6 @@ impl GridSlot {
         }
         self.cached_frame = None;
         self.cached_seq = 0;
-        self.painted_meta = None;
-    }
-
-    fn stop_and_join(&mut self) {
-        if let Some(mut w) = self.worker.take() {
-            w.stop_and_join();
-        }
-        self.cam_item = None;
-        self.cached_frame = None;
         self.painted_meta = None;
     }
 
@@ -616,6 +654,8 @@ struct AppState {
     device_protocols: HashMap<String, DeviceProtocol>,
     device_errors: HashMap<String, String>,
     device_syncing: HashMap<String, bool>,
+    device_sync_failures: HashMap<String, u32>,
+    device_sync_retry_at: HashMap<String, Instant>,
     device_poll_locks: HashMap<String, Arc<AtomicBool>>,
     device_poll_failures: HashMap<String, u32>,
     device_poll_backoff_until: HashMap<String, Instant>,
@@ -656,6 +696,8 @@ struct AppState {
     pb_searching: bool,
     auto_started_initial: bool,
     pending_restore_slots: Vec<Option<String>>,
+    initial_saved_slot_keys: Vec<Option<String>>,
+    initial_saved_maximized: Option<usize>,
     restore_fallback_slots: Vec<(usize, String)>,
     pending_restore_maximized: Option<usize>,
     restore_in_progress: bool,
@@ -663,12 +705,16 @@ struct AppState {
     restore_replaced_count: usize,
     initial_login_prompts_done: bool,
     session_saved_on_close: bool,
+    sessions_shut_down: bool,
     is_fullscreen: bool,
     fullscreen_entered_at: Option<Instant>,
+    fs_mouse_active_at: Option<Instant>,
+    fs_last_mouse_pt: (i32, i32),
+    fs_hover_exit_btn: bool,
     saved_window_style: i32,
     saved_window_rect: RECT,
     repaint_pending: bool,
-    status_msg: RefCell<Option<(String, Instant)>>,
+    status_msg: RefCell<Option<(String, Instant, u64)>>,
     bg_tx: Sender<BgEvent>,
     bg_rx: Receiver<BgEvent>,
 }
@@ -835,7 +881,7 @@ struct GdiPaintCache {
     preview_bb: CanvasBackbuffer,
     pb_video_bb: CanvasBackbuffer,
     pb_timeline_bb: CanvasBackbuffer,
-    last_grid_layout_key: (usize, usize, Option<usize>, bool, bool),
+    last_grid_layout_key: (usize, usize, Option<usize>, bool, bool, bool, bool),
 }
 
 impl GdiPaintCache {
@@ -846,7 +892,7 @@ impl GdiPaintCache {
             preview_bb: CanvasBackbuffer::new(),
             pb_video_bb: CanvasBackbuffer::new(),
             pb_timeline_bb: CanvasBackbuffer::new(),
-            last_grid_layout_key: (0, 0, None, false, false),
+            last_grid_layout_key: (0, 0, None, false, false, false, false),
         }
     }
 
@@ -989,8 +1035,8 @@ pub fn run() -> Result<(), String> {
         ));
         let screen_w = GetSystemMetrics(SM_CXSCREEN);
         let screen_h = GetSystemMetrics(SM_CYSCREEN);
-        let win_w = (screen_w - 80).clamp(800, 1280);
-        let win_h = (screen_h - 80).clamp(560, 760);
+        let win_w = (screen_w - dp(80)).clamp(dp(800).min(screen_w), dp(1280).min(screen_w));
+        let win_h = (screen_h - dp(80)).clamp(dp(560).min(screen_h), dp(760).min(screen_h));
 
         let hwnd_main = CreateWindowExW(
             Default::default(),
@@ -1019,7 +1065,7 @@ pub fn run() -> Result<(), String> {
             font_normal: font_normal.0,
             font_bold: font_bold.0,
         });
-        let config = AppConfig::load();
+        let (config, cfg_load_warning) = AppConfig::load_with_warning();
         let saved_session = config.view_session.clone();
         let (
             init_layout,
@@ -1079,6 +1125,8 @@ pub fn run() -> Result<(), String> {
             )
         };
         let has_saved_session = saved_session.is_some();
+        let initial_saved_slot_keys = init_pending_slots.clone();
+        let initial_saved_maximized = init_pending_max;
         let selected_device_id = config.devices.first().map(|d| d.id.clone());
         let (bg_tx, bg_rx) = mpsc::channel();
         let mut slots = Vec::with_capacity(MAX_GRID_SLOTS);
@@ -1098,6 +1146,8 @@ pub fn run() -> Result<(), String> {
                 device_protocols: HashMap::new(),
                 device_errors: HashMap::new(),
                 device_syncing: HashMap::new(),
+                device_sync_failures: HashMap::new(),
+                device_sync_retry_at: HashMap::new(),
                 device_poll_locks: HashMap::new(),
                 device_poll_failures: HashMap::new(),
                 device_poll_backoff_until: HashMap::new(),
@@ -1137,6 +1187,8 @@ pub fn run() -> Result<(), String> {
                 pb_searching: false,
                 auto_started_initial: init_auto_started,
                 pending_restore_slots: init_pending_slots,
+                initial_saved_slot_keys,
+                initial_saved_maximized,
                 restore_fallback_slots: Vec::new(),
                 pending_restore_maximized: init_pending_max,
                 restore_in_progress: init_restore_active,
@@ -1144,8 +1196,12 @@ pub fn run() -> Result<(), String> {
                 restore_replaced_count: 0,
                 initial_login_prompts_done: false,
                 session_saved_on_close: false,
+                sessions_shut_down: false,
                 is_fullscreen: false,
                 fullscreen_entered_at: None,
+                fs_mouse_active_at: None,
+                fs_last_mouse_pt: (-1, -1),
+                fs_hover_exit_btn: false,
                 saved_window_style: 0,
                 saved_window_rect: RECT::default(),
                 repaint_pending: false,
@@ -1217,26 +1273,47 @@ pub fn run() -> Result<(), String> {
                 ),
             );
             app.refresh_device_filter_combo();
+            app.refresh_live_camera_list();
+            app.update_top_status();
             app.switch_tab(ActiveTab::LiveView);
             app.refresh_devices_table();
+            let enabled_nvr_cnt = app.config.devices.iter().filter(|d| d.enabled).count();
+            if let Some(ref warn) = cfg_load_warning {
+                app.set_status(warn);
+            }
             if app.config.devices.is_empty() && app.config.custom_cameras.is_empty() {
-                app.set_status("Chưa có đầu ghi nào — vào tab 'Quản lí Camera' → '+ Thêm Đầu ghi' hoặc '+ Camera RTSP' để bắt đầu.");
+                if cfg_load_warning.is_none() {
+                    app.set_status("Chưa có đầu ghi nào — vào tab 'Quản lí Camera' → '+ Thêm Đầu ghi' hoặc '+ Camera RTSP' để bắt đầu.");
+                }
+            } else if enabled_nvr_cnt == 0 && !app.config.custom_cameras.is_empty() {
+                if app.restore_in_progress {
+                    app.try_apply_pending_restore();
+                } else if !app.auto_started_initial {
+                    app.auto_started_initial = true;
+                    app.play_first_n_cameras(app.grid_layout.count());
+                }
+            } else if enabled_nvr_cnt == 0 && !app.config.devices.is_empty() {
+                if cfg_load_warning.is_none() {
+                    app.set_status("Tất cả đầu ghi trong cấu hình đang tạm tắt — vào tab 'Quản lí Camera' để bật lại.");
+                }
             } else {
                 app.sync_all_devices();
                 if app.restore_in_progress {
-                    let (r, c) = app.grid_layout.dims();
-                    app.set_status(&format!(
-                        "Đang khôi phục lưới {c}×{r} và các kênh đã lưu..."
-                    ));
+                    if cfg_load_warning.is_none() {
+                        let (r, c) = app.grid_layout.dims();
+                        app.set_status(&format!(
+                            "Đang khôi phục lưới {c}×{r} và các kênh đã lưu..."
+                        ));
+                    }
                     app.try_apply_pending_restore();
-                } else {
+                } else if cfg_load_warning.is_none() {
                     app.set_status("Đang kết nối đầu ghi camera...");
                 }
             }
         });
 
         SetTimer(hwnd_main, TIMER_POLL_STATUS, 35000, None);
-        SetTimer(hwnd_main, TIMER_REPAINT_THROTTLE, 40, None);
+        SetTimer(hwnd_main, TIMER_REPAINT_THROTTLE, 15, None);
         SetTimer(hwnd_main, TIMER_IDLE_CHECK, 5000, None);
 
         ShowWindow(
@@ -1295,7 +1372,7 @@ pub fn run() -> Result<(), String> {
 unsafe fn make_font(face: &str, height: i32, weight: i32) -> HFONT {
     let f = wide(face);
     CreateFontW(
-        height,
+        dp(height),
         0,
         0,
         0,
@@ -1387,7 +1464,7 @@ unsafe fn mk_listview(
         let col = LVCOLUMNW {
             mask: LVCF_FMT | LVCF_TEXT | LVCF_WIDTH,
             fmt: LVCFMT_LEFT,
-            cx: *width,
+            cx: dp(*width),
             pszText: PWSTR(tw.as_mut_ptr()),
             ..Default::default()
         };
@@ -1791,7 +1868,7 @@ unsafe fn create_all_controls(
 }
 
 unsafe fn mv(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) {
-    let _ = MoveWindow(hwnd, x, y, w.max(1), h.max(1), true);
+    let _ = MoveWindow(hwnd, dp(x), dp(y), dp(w).max(1), dp(h).max(1), true);
 }
 
 unsafe fn show(hwnd: HWND, visible: bool) {
@@ -1802,14 +1879,16 @@ impl AppState {
     unsafe fn layout_controls(&self) {
         let mut rc = RECT::default();
         let _ = GetClientRect(self.hwnd_main, &mut rc);
-        let cw = rc.right - rc.left;
-        let ch = rc.bottom - rc.top;
+        let phys_cw = rc.right - rc.left;
+        let phys_ch = rc.bottom - rc.top;
         let c = &self.controls;
 
         if self.is_fullscreen {
-            mv(c.grid_canvas, 0, 0, cw, ch);
+            let _ = MoveWindow(c.grid_canvas, 0, 0, phys_cw.max(1), phys_ch.max(1), true);
             return;
         }
+        let cw = to_logical(phys_cw);
+        let ch = to_logical(phys_ch);
 
         // Top bar (44px)
         mv(c.lbl_brand, 12, 12, 116, 24);
@@ -2053,7 +2132,8 @@ impl AppState {
             *self.status_msg.borrow_mut() = None;
             set_hwnd_text_if_changed(self.controls.lbl_status_bar, "");
         } else {
-            *self.status_msg.borrow_mut() = Some((msg.to_string(), Instant::now()));
+            *self.status_msg.borrow_mut() =
+                Some((msg.to_string(), Instant::now(), STATUS_BAR_TIMEOUT_SECS));
             set_hwnd_text_if_changed(
                 self.controls.lbl_status_bar,
                 &format!("{msg} ({STATUS_BAR_TIMEOUT_SECS}s)"),
@@ -2063,17 +2143,20 @@ impl AppState {
 
     fn tick_status_bar_countdown(&self) {
         let mut guard = self.status_msg.borrow_mut();
-        let clear = if let Some((ref msg, started)) = *guard {
+        let clear = if let Some((ref msg, started, ref mut last_shown)) = *guard {
             let elapsed = started.elapsed().as_secs();
             if elapsed >= STATUS_BAR_TIMEOUT_SECS {
                 set_hwnd_text_if_changed(self.controls.lbl_status_bar, "");
                 true
             } else {
                 let remain = STATUS_BAR_TIMEOUT_SECS - elapsed;
-                set_hwnd_text_if_changed(
-                    self.controls.lbl_status_bar,
-                    &format!("{msg} ({remain}s)"),
-                );
+                if remain != *last_shown {
+                    *last_shown = remain;
+                    set_hwnd_text_if_changed(
+                        self.controls.lbl_status_bar,
+                        &format!("{msg} ({remain}s)"),
+                    );
+                }
                 false
             }
         } else {
@@ -2183,6 +2266,8 @@ impl AppState {
                         Ok((protocol, state)) => {
                             let count = state.channels.len();
                             self.device_errors.remove(&device_id);
+                            self.device_sync_failures.remove(&device_id);
+                            self.device_sync_retry_at.remove(&device_id);
                             self.device_poll_failures.remove(&device_id);
                             self.device_poll_backoff_until.remove(&device_id);
                             self.device_protocols.insert(device_id.clone(), protocol);
@@ -2226,9 +2311,34 @@ impl AppState {
                             }
                         }
                         Err(err) => {
-                            self.device_errors.insert(device_id, err.clone());
+                            let dev_name = self
+                                .config
+                                .devices
+                                .iter()
+                                .find(|d| d.id == device_id)
+                                .map(|d| d.name.clone())
+                                .unwrap_or_else(|| device_id.clone());
+                            let fails = self
+                                .device_sync_failures
+                                .entry(device_id.clone())
+                                .and_modify(|c| *c = c.saturating_add(1))
+                                .or_insert(1);
+                            let wait_s = match *fails {
+                                1 => 15u64,
+                                2 => 30,
+                                3 => 60,
+                                _ => 120,
+                            };
+                            self.device_sync_retry_at
+                                .insert(device_id.clone(), Instant::now() + Duration::from_secs(wait_s));
+                            self.device_errors.insert(
+                                device_id,
+                                format!("Chưa kết nối được (sẽ tự thử lại): {err}"),
+                            );
                             self.update_top_status();
-                            self.set_status(&format!("Lỗi: {err}"));
+                            self.set_status(&format!(
+                                "Chưa kết nối được tới '{dev_name}' (mất mạng/thiết bị tắt) — đã lưu cấu hình và sẽ tự thử kết nối lại."
+                            ));
                             if self.active_tab == ActiveTab::CameraManager {
                                 self.refresh_devices_table();
                             }
@@ -2242,6 +2352,12 @@ impl AppState {
                     Ok((online_ids, statuses)) => {
                         self.device_poll_failures.remove(&device_id);
                         self.device_poll_backoff_until.remove(&device_id);
+                        if self.device_errors.remove(&device_id).is_some() {
+                            self.update_top_status();
+                            if self.active_tab == ActiveTab::CameraManager {
+                                self.refresh_devices_table();
+                            }
+                        }
                         if let Some(state) = self.device_states.get_mut(&device_id) {
                             for ch in &mut state.channels {
                                 let upper = ch.guid.to_uppercase();
@@ -2261,19 +2377,27 @@ impl AppState {
                             self.refresh_channels_table();
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         let fails = self
                             .device_poll_failures
                             .entry(device_id.clone())
                             .and_modify(|c| *c = c.saturating_add(1))
                             .or_insert(1);
-                        let wait_s = match *fails {
+                        let fail_cnt = *fails;
+                        let wait_s = match fail_cnt {
                             1 => 60u64,
                             2 => 120,
                             _ => 240,
                         };
                         self.device_poll_backoff_until
-                            .insert(device_id, Instant::now() + Duration::from_secs(wait_s));
+                            .insert(device_id.clone(), Instant::now() + Duration::from_secs(wait_s));
+                        if fail_cnt >= 2 {
+                            self.device_errors.insert(
+                                device_id,
+                                format!("Mất kết nối tạm thời (đang tự thử lại): {e}"),
+                            );
+                            self.update_top_status();
+                        }
                     }
                 },
                 BgEvent::ActionFinished {
@@ -2770,13 +2894,17 @@ impl AppState {
         );
     }
 
+    fn allow_auto_quad_hd(&self) -> bool {
+        !self.low_cpu.load(Ordering::Relaxed) && self.hw_max_cameras >= 16
+    }
+
     unsafe fn start_camera_in_slot(&mut self, slot_idx: usize, cam: UnifiedCameraItem) {
         if slot_idx >= self.slots.len() {
             return;
         }
         let use_main = self.slots[slot_idx]
             .override_main
-            .unwrap_or_else(|| self.stream_profile.use_main(self.grid_layout));
+            .unwrap_or_else(|| self.stream_profile.use_main(self.grid_layout, self.allow_auto_quad_hd()));
         let url = if use_main {
             cam.rtsp_main_url.clone()
         } else {
@@ -2829,6 +2957,261 @@ impl AppState {
         let _ = InvalidateRect(self.controls.grid_canvas, None, false);
     }
 
+    unsafe fn assign_camera_to_selected_slot(&mut self, cam: UnifiedCameraItem) {
+        let base_layout = self.prev_layout_before_max.unwrap_or(self.grid_layout);
+        let visible_cnt = base_layout
+            .count()
+            .max(self.grid_layout.count())
+            .min(self.slots.len());
+        if visible_cnt == 0 {
+            return;
+        }
+        let target = self
+            .maximized_slot
+            .unwrap_or_else(|| self.selected_slot.min(visible_cnt - 1));
+
+        let same_tile_active = self.slots[target]
+            .cam_item
+            .as_ref()
+            .map(|x| x.key.as_str())
+            == Some(cam.key.as_str())
+            && self.slots[target]
+                .worker
+                .as_ref()
+                .map(|w| {
+                    w.shared
+                        .lock()
+                        .map(|s| !matches!(s.status, StreamStatus::Error(_) | StreamStatus::Stopped))
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
+        if same_tile_active {
+            self.selected_slot = target;
+            let _ = InvalidateRect(self.controls.grid_canvas, None, false);
+            return;
+        }
+
+        if self.slots[target].is_recording() {
+            self.set_status(&format!(
+                "Ô {} đang ghi hình MP4 — hãy dừng ghi hình hoặc chọn ô khác.",
+                target + 1
+            ));
+            return;
+        }
+
+        let dup_idx = (0..visible_cnt).find(|&idx| {
+            idx != target
+                && self.slots[idx]
+                    .cam_item
+                    .as_ref()
+                    .map(|x| x.key.as_str())
+                    == Some(cam.key.as_str())
+        });
+        if let Some(d_idx) = dup_idx {
+            if self.slots[d_idx].is_recording() {
+                self.set_status(&format!(
+                    "Camera '{}' đang ghi hình MP4 ở ô {} — hãy dừng ghi hình trước khi chuyển ô.",
+                    cam.name,
+                    d_idx + 1
+                ));
+                return;
+            }
+        }
+
+        self.clear_restore_slot(target);
+        self.initial_saved_slot_keys.clear();
+        self.initial_saved_maximized = None;
+        let evicted_target_key = self.slots[target].cam_item.as_ref().map(|c| c.key.clone());
+        let dup_orig_dev_id = cam.device_id.clone();
+
+        let desired_main = if self.maximized_slot == Some(target) {
+            match self.stream_profile {
+                StreamProfile::Auto | StreamProfile::Main => true,
+                StreamProfile::Sub => false,
+            }
+        } else {
+            self.stream_profile.use_main(self.grid_layout, self.allow_auto_quad_hd())
+        };
+
+        let cap = self.device_max_streams(&cam.device_id);
+        let mut cap_evicted_slot: Option<usize> = None;
+        if dup_idx.is_none() && self.maximized_slot.is_none() {
+            let active_for_dev = self.slots[..visible_cnt]
+                .iter()
+                .enumerate()
+                .filter(|(idx, s)| {
+                    *idx != target
+                        && s.worker.is_some()
+                        && s.cam_item.as_ref().map(|x| x.device_id.as_str())
+                            == Some(cam.device_id.as_str())
+                })
+                .count();
+            if active_for_dev >= cap {
+                if let Some(evict_idx) = (0..visible_cnt).find(|&idx| {
+                    idx != target
+                        && self.slots[idx].worker.is_some()
+                        && !self.slots[idx].is_recording()
+                        && self.slots[idx]
+                            .cam_item
+                            .as_ref()
+                            .map(|x| x.device_id.as_str())
+                            == Some(cam.device_id.as_str())
+                }) {
+                    self.clear_restore_slot(evict_idx);
+                    self.slots[evict_idx].clear();
+                    cap_evicted_slot = Some(evict_idx);
+                } else {
+                    self.set_status(&format!(
+                        "Đầu ghi này đã đạt tối đa {cap} kênh đang ghi hình — không thể mở thêm."
+                    ));
+                    return;
+                }
+            }
+        }
+
+        let can_move_live_worker = dup_idx
+            .and_then(|d_idx| self.slots[d_idx].worker.as_ref())
+            .map(|w| {
+                w.is_main_stream == desired_main
+                    && w.shared
+                        .lock()
+                        .map(|s| !matches!(s.status, StreamStatus::Error(_) | StreamStatus::Stopped))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+
+        if let Some(d_idx) = dup_idx {
+            if can_move_live_worker {
+                self.clear_restore_slot(d_idx);
+                let moved_worker = self.slots[d_idx].worker.take();
+                let moved_frame = self.slots[d_idx].cached_frame.take();
+                let moved_seq = self.slots[d_idx].cached_seq;
+                self.slots[d_idx].clear();
+
+                self.clear_restore_slot(target);
+                self.slots[target].clear();
+                self.slots[target].worker = moved_worker;
+                self.slots[target].cam_item = Some(cam.clone());
+                self.slots[target].override_main = Some(desired_main);
+                self.slots[target].cached_frame = moved_frame;
+                self.slots[target].cached_seq = moved_seq;
+                self.slots[target].painted_meta = None;
+            } else {
+                self.clear_restore_slot(d_idx);
+                self.slots[d_idx].clear();
+                self.clear_restore_slot(target);
+                self.slots[target].override_main = Some(desired_main);
+                self.start_camera_in_slot(target, cam.clone());
+            }
+        } else {
+            self.clear_restore_slot(target);
+            self.slots[target].override_main = Some(desired_main);
+            self.start_camera_in_slot(target, cam.clone());
+        }
+        self.selected_slot = target;
+
+        if let Some(d_idx) = dup_idx {
+            let used_keys: HashSet<String> = self.slots[..visible_cnt]
+                .iter()
+                .filter_map(|s| s.cam_item.as_ref().map(|c| c.key.clone()))
+                .collect();
+            let mut per_dev_used: HashMap<String, usize> = HashMap::new();
+            for s in &self.slots[..visible_cnt] {
+                let counted = if self.maximized_slot.is_some() {
+                    s.cam_item.is_some()
+                } else {
+                    s.worker.is_some()
+                };
+                if counted {
+                    if let Some(ref c) = s.cam_item {
+                        *per_dev_used.entry(c.device_id.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            let displayed_order: HashMap<String, usize> = self
+                .displayed_cameras
+                .iter()
+                .enumerate()
+                .map(|(i, c)| (c.key.clone(), i))
+                .collect();
+            let all_cams = self.unified_cameras();
+
+            let replacement = all_cams
+                .iter()
+                .enumerate()
+                .filter(|(_, cand)| {
+                    cand.online
+                        && !used_keys.contains(&cand.key)
+                        && per_dev_used.get(&cand.device_id).copied().unwrap_or(0)
+                            < self.device_max_streams(&cand.device_id)
+                })
+                .min_by_key(|(all_idx, cand)| {
+                    let evicted_penalty =
+                        if Some(cand.key.as_str()) != evicted_target_key.as_deref() {
+                            0u8
+                        } else {
+                            1u8
+                        };
+                    let source_tier = if displayed_order.contains_key(&cand.key) {
+                        0u8
+                    } else if cand.device_id == dup_orig_dev_id {
+                        1u8
+                    } else {
+                        2u8
+                    };
+                    let order_idx = displayed_order
+                        .get(&cand.key)
+                        .copied()
+                        .unwrap_or(*all_idx);
+                    (evicted_penalty, source_tier, order_idx)
+                })
+                .map(|(_, cand)| cand.clone());
+
+            if let Some(rep_cam) = replacement {
+                let rep_name = rep_cam.name.clone();
+                if self.maximized_slot.is_some() {
+                    self.slots[d_idx].clear();
+                    self.slots[d_idx].cam_item = Some(rep_cam);
+                } else {
+                    self.slots[d_idx].override_main = None;
+                    self.start_camera_in_slot(d_idx, rep_cam);
+                }
+                self.selected_slot = target;
+                self.set_status(&format!(
+                    "Đã hiển thị '{}' tại ô {} (ô {} tự thay bằng '{}').",
+                    cam.name,
+                    target + 1,
+                    d_idx + 1,
+                    rep_name
+                ));
+            } else {
+                self.set_status(&format!(
+                    "Đã chuyển '{}' sang ô {} (không còn camera chưa hiển thị nào khác cho ô {}).",
+                    cam.name,
+                    target + 1,
+                    d_idx + 1
+                ));
+            }
+        } else if let Some(ev_idx) = cap_evicted_slot {
+            self.set_status(&format!(
+                "Đang hiển thị '{}' tại ô {} (tự ngắt ô {} để giữ trần {cap} luồng của đầu ghi).",
+                cam.name,
+                target + 1,
+                ev_idx + 1
+            ));
+        } else {
+            self.set_status(&format!(
+                "Đang hiển thị '{}' tại ô {}.",
+                cam.name,
+                target + 1
+            ));
+        }
+
+        self.refresh_live_camera_list();
+        self.update_rec_button_label();
+        let _ = InvalidateRect(self.controls.grid_canvas, None, false);
+    }
+
     unsafe fn switch_slot_stream(&mut self, slot_idx: usize, to_main: bool) {
         if let Some(cam) = self.slots.get(slot_idx).and_then(|s| s.cam_item.clone()) {
             self.slots[slot_idx].override_main = Some(to_main);
@@ -2853,7 +3236,7 @@ impl AppState {
             }
             return;
         }
-        let use_main = self.stream_profile.use_main(self.grid_layout);
+        let use_main = self.stream_profile.use_main(self.grid_layout, self.allow_auto_quad_hd());
         let visible = self.grid_layout.count().min(self.slots.len());
         for i in 0..visible {
             let need = self.slots[i]
@@ -2964,7 +3347,7 @@ impl AppState {
             self.grid_layout.dims()
         };
         let dense = rows * cols > 16;
-        let gap = if dense { 2i32 } else { 4i32 };
+        let gap = dp(if dense { 2 } else { 4 });
         let cell_w = ((w - gap * (cols as i32 - 1)) / cols as i32).max(20);
         let cell_h = ((h - gap * (rows as i32 - 1)) / rows as i32).max(20);
 
@@ -3063,6 +3446,8 @@ impl AppState {
 
     fn cancel_pending_restore(&mut self) {
         self.pending_restore_slots.clear();
+        self.initial_saved_slot_keys.clear();
+        self.initial_saved_maximized = None;
         self.restore_fallback_slots.clear();
         self.pending_restore_maximized = None;
         self.restore_in_progress = false;
@@ -3096,6 +3481,11 @@ impl AppState {
         while slot_camera_keys.last().map(|k| k.is_none()).unwrap_or(false) {
             slot_camera_keys.pop();
         }
+        let mut maximized_slot = self.maximized_slot.filter(|&m| m < visible_count);
+        if slot_camera_keys.is_empty() && !self.initial_saved_slot_keys.is_empty() {
+            slot_camera_keys = self.initial_saved_slot_keys.clone();
+            maximized_slot = self.initial_saved_maximized;
+        }
         let window_maximized = if self.is_fullscreen {
             (self.saved_window_style & (WS_MAXIMIZE.0 as i32)) != 0
         } else {
@@ -3111,7 +3501,7 @@ impl AppState {
             grid_rows,
             grid_cols,
             selected_slot: self.selected_slot.min(visible_count.saturating_sub(1)),
-            maximized_slot: self.maximized_slot.filter(|&m| m < visible_count),
+            maximized_slot,
             stream_profile,
             low_cpu: self.low_cpu.load(Ordering::Relaxed),
             device_filter: self.live_device_filter.clone(),
@@ -3203,6 +3593,17 @@ impl AppState {
             .all(|k| k.is_none());
 
         if !any_still_syncing && all_pending_resolved {
+            let any_online_cam = all_cams.iter().any(|c| c.online);
+            if !any_online_cam && !self.initial_saved_slot_keys.is_empty() {
+                // Launched completely offline — keep saved session intact so auto-reconnect
+                // restores the exact layout once the network/DVR comes back.
+                self.pending_restore_slots = self.initial_saved_slot_keys.clone();
+                self.restore_fallback_slots.clear();
+                self.set_status(
+                    "Đang mất mạng / chưa kết nối được đầu ghi — đã giữ nguyên bố cục đã lưu và sẽ tự thử lại.",
+                );
+                return;
+            }
             if !self.restore_fallback_slots.is_empty() {
                 let mut used_keys: HashSet<String> = self.slots[..visible_count]
                     .iter()
@@ -3253,6 +3654,10 @@ impl AppState {
             }
             self.restore_in_progress = false;
             self.pending_restore_slots.clear();
+            if self.restore_kept_count + self.restore_replaced_count > 0 {
+                self.initial_saved_slot_keys.clear();
+                self.initial_saved_maximized = None;
+            }
 
             let (rows, cols) = self.prev_layout_before_max.unwrap_or(self.grid_layout).dims();
             if self.restore_replaced_count > 0 {
@@ -3395,6 +3800,53 @@ impl AppState {
         let _ = InvalidateRect(self.controls.grid_canvas, None, false);
     }
 
+    /// Signals every live stream, playback worker, TVT NVMS session, and pooled HTTP
+    /// Keep-Alive socket to close cleanly in parallel so DVRs immediately release resources.
+    unsafe fn shutdown_all_sessions(&mut self) {
+        if self.sessions_shut_down {
+            return;
+        }
+        self.sessions_shut_down = true;
+
+        let mut join_handles = Vec::new();
+        for slot in &mut self.slots {
+            if let Some(mut w) = slot.worker.take() {
+                if let Some(jh) = w.take_join_handle_for_stop() {
+                    join_handles.push(jh);
+                }
+            }
+            slot.cam_item = None;
+            slot.cached_frame = None;
+        }
+        if let Some(ref pb) = self.pb_worker {
+            pb.signal_stop();
+        }
+
+        let mut logout_handles = Vec::new();
+        for dev in &self.config.devices {
+            let proto = self.device_protocols.get(&dev.id).copied();
+            if self.device_states.contains_key(&dev.id)
+                && proto == Some(DeviceProtocol::TvtNvms9000)
+            {
+                let dev_c = dev.clone();
+                logout_handles.push(thread::spawn(move || {
+                    nvr::logout_device(&dev_c, proto);
+                }));
+            }
+        }
+
+        for jh in join_handles {
+            let _ = jh.join();
+        }
+        if let Some(mut pb) = self.pb_worker.take() {
+            pb.stop_and_join();
+        }
+        for lh in logout_handles {
+            let _ = lh.join();
+        }
+        camera_app::http_keepalive::close_all_pooled_connections();
+    }
+
     unsafe fn toggle_maximize_slot(&mut self, idx: usize) {
         if self.maximized_slot == Some(idx) {
             self.maximized_slot = None;
@@ -3406,7 +3858,7 @@ impl AppState {
                 slot.clear();
             }
             if self.stream_profile == StreamProfile::Auto {
-                let use_main = self.stream_profile.use_main(self.grid_layout);
+                let use_main = self.stream_profile.use_main(self.grid_layout, self.allow_auto_quad_hd());
                 self.switch_slot_stream(idx, use_main);
             }
             self.resume_visible_paused_slots();
@@ -3464,6 +3916,9 @@ impl AppState {
             let (mon_rc, _) = get_monitor_metrics(self.hwnd_main);
             self.is_fullscreen = true;
             self.fullscreen_entered_at = Some(Instant::now());
+            self.fs_mouse_active_at = Some(Instant::now());
+            self.fs_last_mouse_pt = (-1, -1);
+            self.fs_hover_exit_btn = false;
             (
                 new_style,
                 mon_rc,
@@ -3473,6 +3928,9 @@ impl AppState {
         } else {
             self.is_fullscreen = false;
             self.fullscreen_entered_at = None;
+            self.fs_mouse_active_at = None;
+            self.fs_last_mouse_pt = (-1, -1);
+            self.fs_hover_exit_btn = false;
             (
                 self.saved_window_style,
                 self.saved_window_rect,
@@ -3480,6 +3938,20 @@ impl AppState {
                 self.controls.btn_fullscreen,
             )
         }
+    }
+
+    fn is_fs_exit_btn_visible(&self) -> bool {
+        self.is_fullscreen
+            && (self.fs_hover_exit_btn
+                || (0..=dp(56)).contains(&self.fs_last_mouse_pt.1)
+                || self
+                    .fs_mouse_active_at
+                    .map(|t| t.elapsed() < Duration::from_millis(3500))
+                    .unwrap_or(false)
+                || self
+                    .fullscreen_entered_at
+                    .map(|t| t.elapsed() < Duration::from_secs(4))
+                    .unwrap_or(false))
     }
 
     unsafe fn apply_fullscreen_chrome(&mut self) {
@@ -3534,7 +4006,7 @@ impl AppState {
         let mut rc = RECT::default();
         let _ = GetClientRect(self.controls.grid_canvas, &mut rc);
         let (rows, cols) = self.grid_layout.dims();
-        let gap = if rows * cols > 16 { 2i32 } else { 4i32 };
+        let gap = dp(if rows * cols > 16 { 2 } else { 4 });
         let cell_w = ((rc.right - gap * (cols as i32 - 1)) / cols as i32).max(1);
         let cell_h = ((rc.bottom - gap * (rows as i32 - 1)) / rows as i32).max(1);
         let c = (x / (cell_w + gap)).clamp(0, cols as i32 - 1) as usize;
@@ -3545,8 +4017,8 @@ impl AppState {
 
 unsafe fn compute_auto_screen_hw_grid(hwnd: HWND) -> ((usize, usize), SystemResources, i32, i32) {
     let (_, work_rc) = get_monitor_metrics(hwnd);
-    let work_vid_w = (work_rc.right - work_rc.left - 266).max(400);
-    let work_vid_h = (work_rc.bottom - work_rc.top - 116).max(300);
+    let work_vid_w = (to_logical(work_rc.right - work_rc.left) - 266).max(400);
+    let work_vid_h = (to_logical(work_rc.bottom - work_rc.top) - 116).max(300);
     let hw = SystemResources::probe();
     let grid = recommend_grid_for_area_and_hw(work_vid_w, work_vid_h, hw.max_cameras);
     (grid, hw, work_vid_w, work_vid_h)
@@ -3632,6 +4104,21 @@ unsafe fn blit_bgra_aspect(
     );
 }
 
+fn fullscreen_exit_btn_rect(canvas_w: i32) -> RECT {
+    let btn_w = dp(224).min((canvas_w - dp(20)).max(dp(140)));
+    let bx = (canvas_w - btn_w) / 2;
+    RECT {
+        left: bx,
+        top: dp(10),
+        right: bx + btn_w,
+        bottom: dp(42),
+    }
+}
+
+fn pt_in_rect(rc: RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
 unsafe extern "system" fn grid_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -3640,26 +4127,167 @@ unsafe extern "system" fn grid_wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
-        WM_LBUTTONDOWN => {
+        WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             with_app(|app| {
+                if app.is_fullscreen && (x, y) != app.fs_last_mouse_pt {
+                    let was_vis = app.is_fs_exit_btn_visible();
+                    let was_hover = app.fs_hover_exit_btn;
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let btn_rc = fullscreen_exit_btn_rect((rc.right - rc.left).max(1));
+                    app.fs_last_mouse_pt = (x, y);
+                    app.fs_hover_exit_btn = pt_in_rect(btn_rc, x, y);
+                    app.fs_mouse_active_at = Some(Instant::now());
+                    let now_vis = app.is_fs_exit_btn_visible();
+                    if was_vis != now_vis || was_hover != app.fs_hover_exit_btn {
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let exit_fs_hwnd = with_app(|app| {
+                if app.is_fullscreen {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let btn_rc = fullscreen_exit_btn_rect((rc.right - rc.left).max(1));
+                    if (app.is_fs_exit_btn_visible() || y <= dp(56)) && pt_in_rect(btn_rc, x, y) {
+                        return Some(app.hwnd_main);
+                    }
+                }
                 if let Some(idx) = app.hit_test_grid_slot(x, y) {
                     app.selected_slot = idx;
                     app.update_rec_button_label();
                     let _ = InvalidateRect(hwnd, None, false);
                 }
-            });
+                None
+            })
+            .flatten();
+            if let Some(hwnd_main) = exit_fs_hwnd {
+                toggle_fullscreen_outside_borrow(hwnd_main);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             with_app(|app| {
+                if app.is_fullscreen {
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut rc);
+                    let btn_rc = fullscreen_exit_btn_rect((rc.right - rc.left).max(1));
+                    if pt_in_rect(btn_rc, x, y) {
+                        return;
+                    }
+                }
                 if let Some(idx) = app.hit_test_grid_slot(x, y) {
                     app.toggle_maximize_slot(idx);
                 }
             });
+            LRESULT(0)
+        }
+        WM_RBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let ctx = with_app(|app| {
+                if let Some(idx) = app.hit_test_grid_slot(x, y) {
+                    app.selected_slot = idx;
+                    app.update_rec_button_label();
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
+                let slot_idx = app.active_slot_idx();
+                let has_worker = app
+                    .slots
+                    .get(slot_idx)
+                    .and_then(|s| s.worker.as_ref())
+                    .is_some();
+                let is_rec = app
+                    .slots
+                    .get(slot_idx)
+                    .map(|s| s.is_recording())
+                    .unwrap_or(false);
+                let is_main = app
+                    .slots
+                    .get(slot_idx)
+                    .and_then(|s| s.worker.as_ref())
+                    .map(|w| w.is_main_stream)
+                    .unwrap_or(false);
+                (
+                    app.hwnd_main,
+                    app.is_fullscreen,
+                    app.maximized_slot.is_some(),
+                    has_worker,
+                    is_rec,
+                    is_main,
+                )
+            });
+            if let Some((hwnd_main, is_fs, is_max, has_worker, is_rec, is_main)) = ctx {
+                if let Ok(hmenu) = CreatePopupMenu() {
+                    let fs_lbl = wide(if is_fs {
+                        "Thoát toàn màn hình (ESC / F11)"
+                    } else {
+                        "Toàn màn hình (F11)"
+                    });
+                    let _ = AppendMenuW(hmenu, MF_STRING, 1, PCWSTR(fs_lbl.as_ptr()));
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+                    let max_lbl = wide(if is_max {
+                        "Thu nhỏ về khung lưới (Nhấp đúp)"
+                    } else {
+                        "Phóng to ô này (Nhấp đúp)"
+                    });
+                    let _ = AppendMenuW(hmenu, MF_STRING, 2, PCWSTR(max_lbl.as_ptr()));
+
+                    if has_worker {
+                        let stream_lbl = wide(if is_main {
+                            "Chuyển sang luồng Phụ (SD)"
+                        } else {
+                            "Chuyển sang luồng Chính (HD)"
+                        });
+                        let snap_lbl = wide("Chụp ảnh PNG");
+                        let rec_lbl = wide(if is_rec {
+                            "Dừng ghi hình MP4"
+                        } else {
+                            "Ghi hình MP4"
+                        });
+                        let close_lbl = wide("Đóng ô camera này");
+                        let _ = AppendMenuW(hmenu, MF_STRING, 3, PCWSTR(stream_lbl.as_ptr()));
+                        let _ = AppendMenuW(hmenu, MF_STRING, 4, PCWSTR(snap_lbl.as_ptr()));
+                        let _ = AppendMenuW(hmenu, MF_STRING, 5, PCWSTR(rec_lbl.as_ptr()));
+                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                        let _ = AppendMenuW(hmenu, MF_STRING, 6, PCWSTR(close_lbl.as_ptr()));
+                    }
+
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let cmd = TrackPopupMenu(
+                        hmenu,
+                        TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                        pt.x,
+                        pt.y,
+                        0,
+                        hwnd_main,
+                        None,
+                    )
+                    .0 as usize;
+                    let _ = DestroyMenu(hmenu);
+
+                    match cmd {
+                        1 => toggle_fullscreen_outside_borrow(hwnd_main),
+                        2 => handle_command(hwnd_main, ID_LIVE_MAXIMIZE, 0),
+                        3 => handle_command(hwnd_main, ID_LIVE_TOGGLE_HD, 0),
+                        4 => handle_command(hwnd_main, ID_LIVE_SNAP, 0),
+                        5 => handle_command(hwnd_main, ID_LIVE_REC, 0),
+                        6 => handle_command(hwnd_main, ID_LIVE_CLOSE_TILE, 0),
+                        _ => {}
+                    }
+                }
+            }
             LRESULT(0)
         }
         WM_PAINT => {
@@ -3699,15 +4327,21 @@ unsafe extern "system" fn grid_wnd_proc(
                             .fullscreen_entered_at
                             .map(|t| t.elapsed() < Duration::from_secs(4))
                             .unwrap_or(false);
+                    let show_fs_exit_btn = app.is_fs_exit_btn_visible();
+                    let fs_hover = app.fs_hover_exit_btn;
                     let layout_key = (
                         rows,
                         cols,
                         app.maximized_slot,
                         app.is_fullscreen,
                         show_fs_hint,
+                        show_fs_exit_btn,
+                        fs_hover,
                     );
-                    let force_full =
-                        recreated || *last_grid_layout_key != layout_key || show_fs_hint;
+                    let force_full = recreated
+                        || *last_grid_layout_key != layout_key
+                        || show_fs_hint
+                        || show_fs_exit_btn;
                     *last_grid_layout_key = layout_key;
 
                     if force_full {
@@ -3716,10 +4350,16 @@ unsafe extern "system" fn grid_wnd_proc(
                     SetBkMode(mem_dc, TRANSPARENT);
 
                     let dense = rows * cols > 16;
-                    let fast_scale = app.low_cpu.load(Ordering::Relaxed) || (rows * cols >= 4);
+                    let weak_hw =
+                        app.low_cpu.load(Ordering::Relaxed) || app.hw_max_cameras < 16;
+                    let fast_scale = if weak_hw {
+                        rows * cols >= 2
+                    } else {
+                        rows * cols >= 16
+                    };
                     let old_font = SelectObject(mem_dc, app.font_small);
-                    let gap = if dense { 2i32 } else { 4i32 };
-                    let hud_h = if dense { 18i32 } else { 22i32 };
+                    let gap = dp(if dense { 2 } else { 4 });
+                    let hud_h = dp(if dense { 18 } else { 22 });
                     let cell_w = ((w - gap * (cols as i32 - 1)) / cols as i32).max(20);
                     let cell_h = ((h - gap * (rows as i32 - 1)) / rows as i32).max(20);
 
@@ -3930,10 +4570,10 @@ unsafe extern "system" fn grid_wnd_proc(
 
                                 if let Some(m) = toast_msg {
                                     let mr = RECT {
-                                        left: cell_rect.left + 6,
-                                        top: cell_rect.bottom - 24,
-                                        right: cell_rect.right - 6,
-                                        bottom: cell_rect.bottom - 4,
+                                        left: cell_rect.left + dp(6),
+                                        top: cell_rect.bottom - dp(24),
+                                        right: cell_rect.right - dp(6),
+                                        bottom: cell_rect.bottom - dp(4),
                                     };
                                     FillRect(mem_dc, &mr, brushes.hud_bg);
                                     SetTextColor(mem_dc, COL_GREEN);
@@ -4020,20 +4660,54 @@ unsafe extern "system" fn grid_wnd_proc(
                         }
                     }
 
+                    if show_fs_exit_btn {
+                        let btn_rc = fullscreen_exit_btn_rect(w);
+                        let bg_br = if fs_hover {
+                            brushes.cursor_red
+                        } else {
+                            brushes.hud_bg
+                        };
+                        let border_br = if fs_hover {
+                            brushes.border
+                        } else {
+                            brushes.sel_cyan
+                        };
+                        FillRect(mem_dc, &btn_rc, bg_br);
+                        FrameRect(mem_dc, &btn_rc, border_br);
+                        let inner_rc = RECT {
+                            left: btn_rc.left + 1,
+                            top: btn_rc.top + 1,
+                            right: btn_rc.right - 1,
+                            bottom: btn_rc.bottom - 1,
+                        };
+                        FrameRect(mem_dc, &inner_rc, border_br);
+                        let prev_btn_font = SelectObject(mem_dc, app.font_bold);
+                        SetTextColor(mem_dc, COL_TEXT_LIGHT);
+                        let mut bw = wide("✕  Thoát toàn màn hình");
+                        let mut brr = btn_rc;
+                        DrawTextW(
+                            mem_dc,
+                            &mut bw,
+                            &mut brr,
+                            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        SelectObject(mem_dc, prev_btn_font);
+                    }
+
                     if show_fs_hint {
-                        let hint_w = 500.min(w - 24).max(200);
+                        let hint_w = dp(580).min(w - dp(24)).max(dp(200));
                         let hx = (w - hint_w) / 2;
                         let hr = RECT {
                             left: hx,
-                            top: h - 42,
+                            top: h - dp(42),
                             right: hx + hint_w,
-                            bottom: h - 12,
+                            bottom: h - dp(12),
                         };
                         FillRect(mem_dc, &hr, brushes.hud_bg);
                         FrameRect(mem_dc, &hr, brushes.border);
                         SetTextColor(mem_dc, COL_TEXT_LIGHT);
                         let mut hw = wide(
-                            "Nhấn F11 hoặc ESC để thoát toàn màn hình • Nhấp đúp ô để phóng to / thu nhỏ",
+                            "Di chuột lên trên hoặc Chuột phải để Thoát toàn màn hình • Phím tắt: F11 / ESC • Nhấp đúp ô: Phóng to",
                         );
                         let mut hrr = hr;
                         DrawTextW(
@@ -4166,7 +4840,7 @@ unsafe extern "system" fn main_wnd_proc(
     match msg {
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            mmi.ptMinTrackSize = POINT { x: 820, y: 540 };
+            mmi.ptMinTrackSize = POINT { x: dp(820), y: dp(540) };
             LRESULT(0)
         }
         WM_SIZE => {
@@ -4235,6 +4909,20 @@ unsafe extern "system" fn main_wnd_proc(
                 open_login_prompt_dialog(hwnd, dev);
             }
             with_app(|app| {
+                let mut skipped_any = false;
+                for dev in &app.config.devices {
+                    if dev.enabled && dev.password.is_empty() {
+                        app.device_errors.insert(
+                            dev.id.clone(),
+                            "Đã bỏ qua đăng nhập — nhấn Làm mới (F5) để đăng nhập lại".to_string(),
+                        );
+                        skipped_any = true;
+                    }
+                }
+                if skipped_any {
+                    app.update_top_status();
+                    app.refresh_devices_table();
+                }
                 app.initial_login_prompts_done = true;
                 app.try_apply_pending_restore();
             });
@@ -4268,11 +4956,34 @@ unsafe extern "system" fn main_wnd_proc(
                                 app.stop_playback();
                             }
                             app.suspended_by_minimize = true;
+                            camera_app::http_keepalive::close_all_pooled_connections();
                             app.refresh_live_camera_list();
                             app.update_rec_button_label();
                             app.set_status(
                                 "Đã tạm ngắt luồng RTSP khi thu nhỏ > 60s để nhường tải đầu ghi.",
                             );
+                        }
+                    } else if !app.suspended_by_minimize {
+                        let now = Instant::now();
+                        let retry_devs: Vec<NvrDeviceConfig> = app
+                            .config
+                            .devices
+                            .iter()
+                            .filter(|d| {
+                                d.enabled
+                                    && !d.password.is_empty()
+                                    && !app.device_states.contains_key(&d.id)
+                                    && !app.device_syncing.get(&d.id).copied().unwrap_or(false)
+                                    && app
+                                        .device_sync_retry_at
+                                        .get(&d.id)
+                                        .map(|&t| now >= t)
+                                        .unwrap_or(false)
+                            })
+                            .cloned()
+                            .collect();
+                        for dev in retry_devs {
+                            app.sync_device(dev);
                         }
                     }
                 });
@@ -4285,6 +4996,14 @@ unsafe extern "system" fn main_wnd_proc(
                             if entered.elapsed() >= Duration::from_secs(4) {
                                 app.fullscreen_entered_at = None;
                                 fs_hint_expired = true;
+                            }
+                        }
+                        if let Some(active_at) = app.fs_mouse_active_at {
+                            if active_at.elapsed() >= Duration::from_millis(3500) {
+                                app.fs_mouse_active_at = None;
+                                if !app.is_fs_exit_btn_visible() {
+                                    fs_hint_expired = true;
+                                }
                             }
                         }
                     }
@@ -4319,112 +5038,7 @@ unsafe extern "system" fn main_wnd_proc(
                 with_app(|app| {
                     if let Some(row) = lv_selected_index(app.controls.lv_cameras) {
                         if let Some(cam) = app.displayed_cameras.get(row).cloned() {
-                            let max_cnt = app.grid_layout.count().min(app.slots.len());
-                            let mut target = if let Some(m) = app.maximized_slot {
-                                m
-                            } else {
-                                app.slots[..max_cnt]
-                                    .iter()
-                                    .position(|s| {
-                                        s.cam_item.as_ref().map(|x| x.key.as_str()) == Some(&cam.key)
-                                    })
-                                    .unwrap_or_else(|| {
-                                        if app.selected_slot < max_cnt
-                                            && app.slots[app.selected_slot].worker.is_none()
-                                        {
-                                            app.selected_slot
-                                        } else {
-                                            app.slots[..max_cnt]
-                                                .iter()
-                                                .position(|s| s.worker.is_none())
-                                                .unwrap_or_else(|| {
-                                                    let cur = app.selected_slot.min(max_cnt - 1);
-                                                    if !app.slots[cur].is_recording() {
-                                                        cur
-                                                    } else {
-                                                        app.slots[..max_cnt]
-                                                            .iter()
-                                                            .position(|s| !s.is_recording())
-                                                            .unwrap_or(cur)
-                                                    }
-                                                })
-                                        }
-                                    })
-                            };
-                            let cap = app.device_max_streams(&cam.device_id);
-                            let active_for_dev = app.slots[..max_cnt]
-                                .iter()
-                                .enumerate()
-                                .filter(|(idx, s)| {
-                                    *idx != target
-                                        && s.worker.is_some()
-                                        && s.cam_item.as_ref().map(|x| x.device_id.as_str())
-                                            == Some(cam.device_id.as_str())
-                                })
-                                .count();
-                            let mut replaced_due_to_cap = false;
-                            if app.maximized_slot.is_none() && active_for_dev >= cap {
-                                if let Some(existing_idx) = app.slots[..max_cnt]
-                                    .iter()
-                                    .position(|s| {
-                                        s.worker.is_some()
-                                            && !s.is_recording()
-                                            && s.cam_item.as_ref().map(|x| x.device_id.as_str())
-                                                == Some(cam.device_id.as_str())
-                                    })
-                                    .or_else(|| {
-                                        app.slots[..max_cnt].iter().position(|s| {
-                                            s.worker.is_some()
-                                                && s.cam_item
-                                                    .as_ref()
-                                                    .map(|x| x.device_id.as_str())
-                                                    == Some(cam.device_id.as_str())
-                                        })
-                                    })
-                                {
-                                    target = existing_idx;
-                                    replaced_due_to_cap = true;
-                                }
-                            }
-                            let already_active = app.slots[target]
-                                .cam_item
-                                .as_ref()
-                                .map(|x| x.key.as_str())
-                                == Some(cam.key.as_str())
-                                && app.slots[target]
-                                    .worker
-                                    .as_ref()
-                                    .map(|w| {
-                                        w.shared
-                                            .lock()
-                                            .map(|s| {
-                                                !matches!(
-                                                    s.status,
-                                                    StreamStatus::Error(_) | StreamStatus::Stopped
-                                                )
-                                            })
-                                            .unwrap_or(false)
-                                    })
-                                    .unwrap_or(false);
-                            if already_active {
-                                app.selected_slot = target;
-                                let _ = InvalidateRect(app.controls.grid_canvas, None, false);
-                                return;
-                            }
-                            if app.slots[target].is_recording() {
-                                app.set_status("Ô đang chọn đang ghi hình MP4 — hãy dừng ghi hình hoặc chọn ô trống khác.");
-                                return;
-                            }
-                            app.clear_restore_slot(target);
-                            app.selected_slot = target;
-                            app.slots[target].override_main = None;
-                            app.start_camera_in_slot(target, cam);
-                            if replaced_due_to_cap {
-                                app.set_status(&format!(
-                                    "Đầu ghi này tối đa {cap} kênh xem cùng lúc để giữ ổn định — đã chuyển sang ô {}.",
-                                    target + 1
-                                ));
-                            }
+                            app.assign_camera_to_selected_slot(cam);
                         }
                     }
                 });
@@ -4514,17 +5128,24 @@ unsafe extern "system" fn main_wnd_proc(
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }
+        0x0011 /* WM_QUERYENDSESSION */ => LRESULT(1),
+        0x0016 /* WM_ENDSESSION */ => {
+            if wparam.0 != 0 {
+                with_app(|app| {
+                    if !app.session_saved_on_close {
+                        app.save_view_session();
+                    }
+                    app.shutdown_all_sessions();
+                });
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             with_app(|app| {
                 if !app.session_saved_on_close {
                     app.save_view_session();
                 }
-                for slot in &mut app.slots {
-                    slot.stop_and_join();
-                }
-                if let Some(mut pb) = app.pb_worker.take() {
-                    pb.stop_and_join();
-                }
+                app.shutdown_all_sessions();
             });
             GDI_CACHE.with(|c| {
                 if let Ok(mut cache) = c.try_borrow_mut() {
@@ -4608,15 +5229,23 @@ unsafe fn handle_command(hwnd_main: HWND, id: usize, notif: u32) {
                     SendMessageW(app.controls.chk_low_cpu, BM_GETCHECK, WPARAM(0), LPARAM(0)).0
                         == BST_CHECKED as isize;
                 app.low_cpu.store(checked, Ordering::Relaxed);
-                for s in &app.slots {
+                for s in &mut app.slots {
+                    s.painted_meta = None;
                     if let Some(ref w) = s.worker {
                         w.set_low_cpu(checked);
                     }
+                    if app.stream_profile == StreamProfile::Auto {
+                        s.override_main = None;
+                    }
                 }
+                if app.stream_profile == StreamProfile::Auto {
+                    app.apply_stream_profile_to_active();
+                }
+                let _ = InvalidateRect(app.controls.grid_canvas, None, false);
                 app.set_status(if checked {
-                    "Đã bật chế độ tiết kiệm CPU (giới hạn 10 fps hiển thị, scale nhanh)."
+                    "Đã bật chế độ tiết kiệm CPU (giới hạn 10 fps hiển thị, scale nhanh, ưu tiên SD)."
                 } else {
-                    "Đã tắt chế độ tiết kiệm CPU."
+                    "Đã tắt chế độ tiết kiệm CPU (mở lại làm mịn hình & Auto HD cho lưới 2×2 trên máy khá)."
                 });
             });
         }
@@ -4785,6 +5414,8 @@ unsafe fn handle_command(hwnd_main: HWND, id: usize, notif: u32) {
                     s.clear();
                 }
                 app.clear_restore_slot(idx);
+                app.initial_saved_slot_keys.clear();
+                app.initial_saved_maximized = None;
                 app.refresh_live_camera_list();
                 app.update_rec_button_label();
                 let _ = InvalidateRect(app.controls.grid_canvas, None, false);
@@ -4954,75 +5585,7 @@ unsafe fn handle_command(hwnd_main: HWND, id: usize, notif: u32) {
                             motion: ch.motion_status.clone(),
                         };
                         app.switch_tab(ActiveTab::LiveView);
-                        let max_cnt = app.grid_layout.count().min(app.slots.len());
-                        if let Some(existing_idx) = app.slots[..max_cnt].iter().position(|s| {
-                            s.cam_item.as_ref().map(|x| x.key.as_str()) == Some(item.key.as_str())
-                                && s.worker.is_some()
-                        }) {
-                            app.selected_slot = existing_idx;
-                            let _ = InvalidateRect(app.controls.grid_canvas, None, false);
-                            return;
-                        }
-                        let mut target = app.maximized_slot.unwrap_or_else(|| {
-                            let cur = app.selected_slot.min(max_cnt.saturating_sub(1));
-                            if !app.slots[cur].is_recording() {
-                                cur
-                            } else {
-                                app.slots[..max_cnt]
-                                    .iter()
-                                    .position(|s| !s.is_recording())
-                                    .unwrap_or(cur)
-                            }
-                        });
-                        let cap = app.device_max_streams(&item.device_id);
-                        let active_for_dev = app.slots[..max_cnt]
-                            .iter()
-                            .enumerate()
-                            .filter(|(idx, s)| {
-                                *idx != target
-                                    && s.worker.is_some()
-                                    && s.cam_item.as_ref().map(|x| x.device_id.as_str())
-                                        == Some(item.device_id.as_str())
-                            })
-                            .count();
-                        let mut replaced_due_to_cap = false;
-                        if app.maximized_slot.is_none() && active_for_dev >= cap {
-                            if let Some(existing_idx) = app.slots[..max_cnt]
-                                .iter()
-                                .position(|s| {
-                                    s.worker.is_some()
-                                        && !s.is_recording()
-                                        && s.cam_item.as_ref().map(|x| x.device_id.as_str())
-                                            == Some(item.device_id.as_str())
-                                })
-                                .or_else(|| {
-                                    app.slots[..max_cnt].iter().position(|s| {
-                                        s.worker.is_some()
-                                            && s.cam_item.as_ref().map(|x| x.device_id.as_str())
-                                                == Some(item.device_id.as_str())
-                                    })
-                                })
-                            {
-                                target = existing_idx;
-                                replaced_due_to_cap = true;
-                            }
-                        }
-                        if app.slots[target].is_recording() {
-                            app.set_status("Ô đang chọn đang ghi hình MP4 — hãy dừng ghi hình hoặc chọn ô trống khác.");
-                            return;
-                        }
-                        app.clear_restore_slot(target);
-                        app.selected_slot = target;
-                        if target < app.slots.len() {
-                            app.slots[target].override_main = None;
-                        }
-                        app.start_camera_in_slot(target, item);
-                        if replaced_due_to_cap {
-                            app.set_status(&format!(
-                                "Đầu ghi này tối đa {cap} kênh xem cùng lúc để giữ ổn định — đã chuyển sang ô {}.",
-                                target + 1
-                            ));
-                        }
+                        app.assign_camera_to_selected_slot(item);
                     }
                 }
             });
@@ -5390,6 +5953,7 @@ enum DialogKind {
         edt_pass: HWND,
         edt_group: HWND,
         chk_remember: HWND,
+        lbl_msg: HWND,
     },
     LoginPrompt {
         dev_id: String,
@@ -5432,8 +5996,8 @@ unsafe fn create_modal_shell(parent: HWND, title: &str, width: i32, height: i32)
     let mut rc = RECT {
         left: 0,
         top: 0,
-        right: width,
-        bottom: height,
+        right: dp(width),
+        bottom: dp(height),
     };
     let style = WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
     let _ = AdjustWindowRectEx(&mut rc, style, false, WS_EX_DLGMODALFRAME);
@@ -5599,7 +6163,7 @@ unsafe fn open_about_help_dialog(parent: HWND) {
          \r\n\
          [2] HƯỚNG DẪN SỬ DỤNG NHANH\r\n\
          • Xem trực tiếp: chọn đầu ghi/nhóm hoặc tìm tên camera; bấm lưới 1×1..4×4 hoặc lưới\r\n\
-           tối ưu tự đo. Mặc định Tự động (Auto) dùng SD cho nhiều ô, HD khi xem 1 kênh.\r\n\
+           tối ưu tự đo. Mặc định Tự động (Auto) dùng HD cho 1×1 và 2×2 (máy khá), tự hạ về SD trên máy yếu / bật Tiết kiệm CPU hoặc lưới ≥ 3×3.\r\n\
          • Xem lại: chọn đầu ghi, kênh, ngày (YYYY-MM-DD) → Tìm bản ghi → bấm đoạn ghi hoặc\r\n\
            nhấp trực tiếp trên thanh Timeline 24h để phát/tua, chụp ảnh hoặc lưu đoạn MP4.\r\n\
          • Quản lí Camera: thêm/sửa/xóa đầu ghi & kênh (mọi thao tác ảnh hưởng thiết bị đều\r\n\
@@ -5608,8 +6172,8 @@ unsafe fn open_about_help_dialog(parent: HWND) {
          [3] PHÍM TẮT & THAO TÁC CHUỘT\r\n\
          • F1: Mở Thông tin & Hướng dẫn sử dụng.\r\n\
          • F5: Đồng bộ / làm mới lại danh sách đầu ghi.\r\n\
-         • F11: Bật / tắt chế độ Toàn màn hình (chỉ hiển thị lưới camera).\r\n\
-         • ESC: Thoát chế độ Toàn màn hình.\r\n\
+         • F11 / ESC: Bật / tắt chế độ Toàn màn hình (chỉ hiển thị lưới camera).\r\n\
+         • Chuột ở Toàn màn hình: Di chuột lên trên bấm '✕ Thoát toàn màn hình' hoặc Chuột phải → menu thao tác nhanh.\r\n\
          • Nhấp đúp ô camera: Phóng to 1 kênh (Full HD) / Thu nhỏ về lưới cũ.\r\n\
          • Nhấp thanh Timeline 24h: Tua nhanh tới thời điểm cần xem lại.\r\n\
          \r\n\
@@ -5749,7 +6313,7 @@ unsafe fn open_nvr_dialog(parent: HWND, editing: Option<NvrDeviceConfig>) {
         LPARAM(0),
     );
     let lbl_msg = mk_lbl(dlg, hinst, "", font);
-    mv(lbl_msg, 16, 236, 414, 24);
+    mv(lbl_msg, 16, 232, 414, 34);
 
     let btn_test = mk_btn(dlg, hinst, "Kiểm tra kết nối", ID_DLG_TEST, font);
     mv(btn_test, 16, 272, 130, 30);
@@ -5784,7 +6348,7 @@ unsafe fn open_custom_cam_dialog(parent: HWND, editing: Option<CustomCameraConfi
     } else {
         "Thêm Camera RTSP riêng"
     };
-    let (dlg, hinst, font, _) = create_modal_shell(parent, title, 450, 294);
+    let (dlg, hinst, font, _) = create_modal_shell(parent, title, 450, 324);
     let edt_name = dlg_row_edit(
         dlg, hinst, font, "Tên Camera:",
         editing.as_ref().map(|c| c.name.as_str()).unwrap_or(""), 16, 0,
@@ -5856,12 +6420,16 @@ unsafe fn open_custom_cam_dialog(parent: HWND, editing: Option<CustomCameraConfi
         WPARAM(if remember_pw { BST_CHECKED } else { BST_UNCHECKED }),
         LPARAM(0),
     );
-    let btn_suggest = mk_btn(dlg, hinst, "Tự gợi ý luồng phụ", ID_DLG_SUGGEST_SUB, font);
-    mv(btn_suggest, 16, 244, 146, 30);
+    let lbl_msg = mk_lbl(dlg, hinst, "", font);
+    mv(lbl_msg, 16, 234, 414, 32);
+    let btn_test = mk_btn(dlg, hinst, "Kiểm tra RTSP", ID_DLG_TEST, font);
+    mv(btn_test, 16, 272, 108, 30);
+    let btn_suggest = mk_btn(dlg, hinst, "Gợi ý Sub", ID_DLG_SUGGEST_SUB, font);
+    mv(btn_suggest, 130, 272, 96, 30);
     let btn_ok = mk_btn(dlg, hinst, "Lưu", ID_DLG_OK, font);
-    mv(btn_ok, 250, 244, 86, 30);
+    mv(btn_ok, 250, 272, 86, 30);
     let btn_cancel = mk_btn(dlg, hinst, "Hủy", ID_DLG_CANCEL, font);
-    mv(btn_cancel, 344, 244, 86, 30);
+    mv(btn_cancel, 344, 272, 86, 30);
 
     run_modal_loop(
         parent,
@@ -5878,6 +6446,7 @@ unsafe fn open_custom_cam_dialog(parent: HWND, editing: Option<CustomCameraConfi
                 edt_pass,
                 edt_group,
                 chk_remember,
+                lbl_msg,
             },
         }),
     );
@@ -6049,10 +6618,18 @@ unsafe extern "system" fn modal_dlg_proc(
         WM_APP_DLG_TEST_RESULT => {
             let res = Box::from_raw(lparam.0 as *mut Result<String, String>);
             if !ptr.is_null() {
-                if let DialogKind::Nvr { lbl_msg, .. } = &(*ptr).kind {
+                let lbl_opt = match &(*ptr).kind {
+                    DialogKind::Nvr { lbl_msg, .. } => Some(*lbl_msg),
+                    DialogKind::CustomCam { lbl_msg, .. } => Some(*lbl_msg),
+                    _ => None,
+                };
+                if let Some(lbl_msg) = lbl_opt {
                     match *res {
-                        Ok(m) => set_hwnd_text(*lbl_msg, &m),
-                        Err(e) => set_hwnd_text(*lbl_msg, &format!("Lỗi: {e}")),
+                        Ok(m) => set_hwnd_text(lbl_msg, &m),
+                        Err(e) => set_hwnd_text(
+                            lbl_msg,
+                            &format!("Chưa kết nối được: {e} (vẫn có thể Lưu để tự kết nối khi có mạng)"),
+                        ),
                     }
                 }
             }
@@ -6152,55 +6729,96 @@ unsafe extern "system" fn modal_dlg_proc(
                     open_in_windows(cfg_path);
                 }
             } else if id == ID_DLG_TEST {
-                if let DialogKind::Nvr {
-                    edt_url,
-                    cmb_protocol,
-                    edt_rtsp,
-                    edt_user,
-                    edt_pass,
-                    lbl_msg,
-                    ..
-                } = &(*ptr).kind
-                {
-                    let url = get_hwnd_text(*edt_url);
-                    let (host, port) = parse_web_url(&url);
-                    let proto_sel =
-                        SendMessageW(*cmb_protocol, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
-                    let protocol = protocol_from_combo_idx(proto_sel);
-                    let tmp_dev = NvrDeviceConfig {
-                        id: "tmp-test".to_string(),
-                        name: "Test".to_string(),
-                        web_url: url.trim().to_string(),
-                        host,
-                        http_port: port,
-                        rtsp_port_override: get_hwnd_text(*edt_rtsp).trim().parse::<u16>().ok(),
-                        username: get_hwnd_text(*edt_user).trim().to_string(),
-                        password: get_hwnd_text(*edt_pass),
-                        enabled: true,
-                        protocol,
-                        remember_password: false,
-                        max_rtsp_streams: None,
-                    };
-                    set_hwnd_text(*lbl_msg, "Đang kiểm tra kết nối...");
-                    let dlg_raw = hwnd.0;
-                    thread::spawn(move || {
-                        let res = nvr::fetch_full_state(&tmp_dev).map(|(p, st)| {
-                            format!(
-                                "OK! [{}] {} • {} kênh • RTSP {}",
-                                p.label_vi(),
-                                st.info.product_model,
-                                st.channels.len(),
-                                st.info.rtsp_port
-                            )
+                match &(*ptr).kind {
+                    DialogKind::Nvr {
+                        edt_url,
+                        cmb_protocol,
+                        edt_rtsp,
+                        edt_user,
+                        edt_pass,
+                        lbl_msg,
+                        ..
+                    } => {
+                        let url = get_hwnd_text(*edt_url);
+                        let (host, port) = parse_web_url(&url);
+                        let proto_sel =
+                            SendMessageW(*cmb_protocol, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0;
+                        let protocol = protocol_from_combo_idx(proto_sel);
+                        let tmp_dev = NvrDeviceConfig {
+                            id: "tmp-test".to_string(),
+                            name: "Test".to_string(),
+                            web_url: url.trim().to_string(),
+                            host,
+                            http_port: port,
+                            rtsp_port_override: get_hwnd_text(*edt_rtsp).trim().parse::<u16>().ok(),
+                            username: get_hwnd_text(*edt_user).trim().to_string(),
+                            password: get_hwnd_text(*edt_pass),
+                            enabled: true,
+                            protocol,
+                            remember_password: false,
+                            max_rtsp_streams: None,
+                        };
+                        set_hwnd_text(*lbl_msg, "Đang kiểm tra kết nối...");
+                        let dlg_raw = hwnd.0;
+                        thread::spawn(move || {
+                            let res = nvr::fetch_full_state(&tmp_dev).map(|(p, st)| {
+                                format!(
+                                    "OK! [{}] {} • {} kênh • RTSP {}",
+                                    p.label_vi(),
+                                    st.info.product_model,
+                                    st.channels.len(),
+                                    st.info.rtsp_port
+                                )
+                            });
+                            let boxed = Box::into_raw(Box::new(res));
+                            let _ = PostMessageW(
+                                HWND(dlg_raw),
+                                WM_APP_DLG_TEST_RESULT,
+                                WPARAM(0),
+                                LPARAM(boxed as isize),
+                            );
                         });
-                        let boxed = Box::into_raw(Box::new(res));
-                        let _ = PostMessageW(
-                            HWND(dlg_raw),
-                            WM_APP_DLG_TEST_RESULT,
-                            WPARAM(0),
-                            LPARAM(boxed as isize),
-                        );
-                    });
+                    }
+                    DialogKind::CustomCam {
+                        edt_main,
+                        edt_user,
+                        edt_pass,
+                        lbl_msg,
+                        ..
+                    } => {
+                        let url = get_hwnd_text(*edt_main).trim().to_string();
+                        if !url.starts_with("rtsp://") || url.len() <= "rtsp://".len() {
+                            set_hwnd_text(*lbl_msg, "URL RTSP không hợp lệ (cần bắt đầu bằng rtsp://)");
+                            return LRESULT(0);
+                        }
+                        let user = get_hwnd_text(*edt_user).trim().to_string();
+                        let pass = get_hwnd_text(*edt_pass);
+                        set_hwnd_text(*lbl_msg, "Đang kiểm tra kết nối RTSP...");
+                        let dlg_raw = hwnd.0;
+                        thread::spawn(move || {
+                            let cfg = camera_app::rtsp::RtspConfig::live(
+                                url,
+                                if user.is_empty() { None } else { Some(user) },
+                                if pass.is_empty() { None } else { Some(pass) },
+                            );
+                            let res = camera_app::rtsp::RtspClient::connect(&cfg).map(|mut c| {
+                                let codec_lbl = match c.codec {
+                                    camera_app::rtsp::VideoCodec::H264 => "H.264",
+                                    camera_app::rtsp::VideoCodec::H265 => "H.265/HEVC",
+                                };
+                                c.teardown();
+                                format!("OK! Đã kết nối RTSP ({codec_lbl}).")
+                            });
+                            let boxed = Box::into_raw(Box::new(res));
+                            let _ = PostMessageW(
+                                HWND(dlg_raw),
+                                WM_APP_DLG_TEST_RESULT,
+                                WPARAM(0),
+                                LPARAM(boxed as isize),
+                            );
+                        });
+                    }
+                    _ => {}
                 }
             } else if id == ID_DLG_OK {
                 enum PendingDlgOk {
@@ -7083,7 +7701,7 @@ unsafe extern "system" fn pb_video_wnd_proc(
                     let old_font = SelectObject(mem_dc, app.font_normal);
                     let video_rect = RECT {
                         left: 2,
-                        top: 24,
+                        top: dp(24),
                         right: w - 2,
                         bottom: h - 2,
                     };
@@ -7149,7 +7767,7 @@ unsafe extern "system" fn pb_video_wnd_proc(
                             left: 1,
                             top: 1,
                             right: w - 1,
-                            bottom: 24,
+                            bottom: dp(24),
                         };
                         FillRect(mem_dc, &hud_rect, brushes.hud_bg);
                         let st_lbl = match status {
@@ -7192,10 +7810,10 @@ unsafe extern "system" fn pb_video_wnd_proc(
 
                         if let Some(m) = toast {
                             let mr = RECT {
-                                left: 10,
-                                top: h - 30,
-                                right: w - 10,
-                                bottom: h - 6,
+                                left: dp(10),
+                                top: h - dp(30),
+                                right: w - dp(10),
+                                bottom: h - dp(6),
                             };
                             FillRect(mem_dc, &mr, brushes.hud_bg);
                             SetTextColor(mem_dc, COL_GREEN);
@@ -7260,7 +7878,7 @@ unsafe extern "system" fn pb_timeline_wnd_proc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let pad = 12i32;
+            let pad = dp(12);
             let bar_w = (rc.right - rc.left - pad * 2).max(1);
             let ratio = ((x - pad) as f64 / bar_w as f64).clamp(0.0, 0.9999);
             let clicked_sec = (ratio * 86400.0) as u32;
@@ -7313,10 +7931,10 @@ unsafe extern "system" fn pb_timeline_wnd_proc(
                 FrameRect(mem_dc, &rc, brushes.border);
                 SetBkMode(mem_dc, TRANSPARENT);
 
-                let pad = 12i32;
+                let pad = dp(12);
                 let bar_w = (w - pad * 2).max(10);
-                let bar_top = 20i32;
-                let bar_bot = h - 18;
+                let bar_top = dp(20);
+                let bar_bot = h - dp(18);
                 let bar_rc = RECT {
                     left: pad,
                     top: bar_top,

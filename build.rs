@@ -27,7 +27,7 @@ fn main() {
     // Intentionally omits Common-Controls v6 so dark-theme checkboxes keep crisp light text.
     let manifest_path = out_dir.join("app.manifest");
     let manifest_xml = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
   <assemblyIdentity version="1.0.0.0" processorArchitecture="x86" name="RustCam.VMS.Desktop" type="win32"/>
   <description>RustCam VMS</description>
   <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
@@ -37,6 +37,11 @@ fn main() {
       </requestedPrivileges>
     </security>
   </trustInfo>
+  <asmv3:application>
+    <asmv3:windowsSettings xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">
+      <dpiAware>true</dpiAware>
+    </asmv3:windowsSettings>
+  </asmv3:application>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>
       <!-- Windows 7 -->
