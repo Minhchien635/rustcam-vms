@@ -7,6 +7,10 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "linux" {
+        build_linux_decoder_shim();
+        return;
+    }
     if target_os != "windows" {
         return;
     }
@@ -345,4 +349,68 @@ fn sd_rounded_box(px: f32, py: f32, bx: f32, by: f32, r: f32) -> f32 {
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
+}
+
+fn build_linux_decoder_shim() {
+    println!("cargo:rerun-if-changed=src/linux_decoder_shim.c");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR missing"));
+    let manifest_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR missing"));
+    let src_c = manifest_dir.join("src").join("linux_decoder_shim.c");
+    let obj_path = out_dir.join("linux_decoder_shim.o");
+    let lib_path = out_dir.join("librustcam_ffshim.a");
+
+    let cflags_out = Command::new("pkg-config")
+        .args(["--cflags", "libavcodec", "libavutil"])
+        .output()
+        .expect("Failed to run pkg-config for libavcodec/libavutil");
+    if !cflags_out.status.success() {
+        panic!(
+            "pkg-config --cflags libavcodec libavutil failed: {}",
+            String::from_utf8_lossy(&cflags_out.stderr)
+        );
+    }
+    let cflags_str = String::from_utf8_lossy(&cflags_out.stdout);
+
+    let mut gcc = Command::new("gcc");
+    gcc.args(["-O3", "-fPIC", "-Wall", "-c"]);
+    for flag in cflags_str.split_whitespace() {
+        gcc.arg(flag);
+    }
+    gcc.arg(&src_c).arg("-o").arg(&obj_path);
+    let st = gcc.status().expect("Failed to execute gcc");
+    if !st.success() {
+        panic!("gcc failed compiling src/linux_decoder_shim.c");
+    }
+
+    let ar_st = Command::new("ar")
+        .args(["rcs"])
+        .arg(&lib_path)
+        .arg(&obj_path)
+        .status()
+        .expect("Failed to execute ar");
+    if !ar_st.success() {
+        panic!("ar failed archiving librustcam_ffshim.a");
+    }
+
+    let libs_out = Command::new("pkg-config")
+        .args(["--libs", "libavcodec", "libavutil"])
+        .output()
+        .expect("Failed to run pkg-config --libs libavcodec libavutil");
+    if !libs_out.status.success() {
+        panic!(
+            "pkg-config --libs libavcodec libavutil failed: {}",
+            String::from_utf8_lossy(&libs_out.stderr)
+        );
+    }
+    let libs_str = String::from_utf8_lossy(&libs_out.stdout);
+    println!("cargo:rustc-link-search=native={}", out_dir.display());
+    println!("cargo:rustc-link-lib=static=rustcam_ffshim");
+    for tok in libs_str.split_whitespace() {
+        if let Some(dir) = tok.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={dir}");
+        } else if let Some(lib) = tok.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
 }

@@ -1,17 +1,24 @@
 use base64::Engine;
 use std::collections::hash_map::RandomState;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::hash::{BuildHasher, Hasher};
+#[cfg(windows)]
 use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
 use windows::core::{PCSTR, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 
 pub const PORTABLE_ENC_PREFIX: &str = "enc1:";
 pub const DPAPI_PREFIX: &str = "dpapi:";
+#[cfg(windows)]
 const ENTROPY: &[u8] = b"RustCamVMS-DPAPI-v1";
+#[cfg(windows)]
 const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
 
 // Application master key for portable cross-PC config encryption (enc1:).
@@ -26,12 +33,14 @@ const PORTABLE_MASTER_KEY: [u8; 32] = [
 
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[cfg(windows)]
 #[repr(C)]
 struct DataBlob {
     cb_data: u32,
     pb_data: *mut u8,
 }
 
+#[cfg(windows)]
 type FnCryptProtectData = unsafe extern "system" fn(
     p_data_in: *const DataBlob,
     sz_data_descr: *const u16,
@@ -42,6 +51,7 @@ type FnCryptProtectData = unsafe extern "system" fn(
     p_data_out: *mut DataBlob,
 ) -> i32;
 
+#[cfg(windows)]
 type FnCryptUnprotectData = unsafe extern "system" fn(
     p_data_in: *const DataBlob,
     ppsz_data_descr: *mut *mut u16,
@@ -52,17 +62,21 @@ type FnCryptUnprotectData = unsafe extern "system" fn(
     p_data_out: *mut DataBlob,
 ) -> i32;
 
+#[cfg(windows)]
 extern "system" {
     fn LocalFree(hmem: *mut c_void) -> *mut c_void;
 }
 
+#[cfg(windows)]
 struct DpapiApi {
     protect: FnCryptProtectData,
     unprotect: FnCryptUnprotectData,
 }
 
+#[cfg(windows)]
 static DPAPI_API: OnceLock<Result<DpapiApi, String>> = OnceLock::new();
 
+#[cfg(windows)]
 fn load_dpapi() -> Result<&'static DpapiApi, String> {
     let res = DPAPI_API.get_or_init(|| unsafe {
         let dll_name: Vec<u16> = "crypt32.dll\0".encode_utf16().collect();
@@ -362,6 +376,7 @@ fn decrypt_portable(b64: &str) -> Result<String, String> {
         .map_err(|e| format!("Mật khẩu giải mã không phải UTF-8: {e}"))
 }
 
+#[cfg(windows)]
 pub fn encrypt_dpapi(plaintext: &str) -> Result<String, String> {
     if plaintext.is_empty() {
         return Ok(String::new());
@@ -409,6 +424,15 @@ pub fn encrypt_dpapi(plaintext: &str) -> Result<String, String> {
     Ok(format!("{DPAPI_PREFIX}{encrypted}"))
 }
 
+#[cfg(not(windows))]
+pub fn encrypt_dpapi(plaintext: &str) -> Result<String, String> {
+    if plaintext.is_empty() {
+        return Ok(String::new());
+    }
+    Err("DPAPI chỉ hỗ trợ trên Windows; trên Linux hãy dùng mã hóa di động enc1:.".to_string())
+}
+
+#[cfg(windows)]
 fn decrypt_dpapi(b64: &str) -> Result<String, String> {
     let cipher = base64::engine::general_purpose::STANDARD
         .decode(b64)
@@ -454,6 +478,14 @@ fn decrypt_dpapi(b64: &str) -> Result<String, String> {
         text
     }?;
     Ok(plain)
+}
+
+#[cfg(not(windows))]
+fn decrypt_dpapi(_b64: &str) -> Result<String, String> {
+    Err(
+        "Mật khẩu định dạng dpapi: chỉ giải mã được trên máy Windows gốc; hãy mở app trên Windows để tự nâng cấp sang enc1:."
+            .to_string(),
+    )
 }
 
 pub fn is_encrypted(s: &str) -> bool {
@@ -549,6 +581,7 @@ mod tests {
         assert!(decrypt_password(&tampered).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_dpapi_backward_compat_roundtrip() {
         let legacy_dpapi = encrypt_dpapi("LegacyDpapi#123").expect("dpapi encrypt failed");

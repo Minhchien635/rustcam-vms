@@ -1,9 +1,17 @@
+#[cfg(windows)]
 use crate::rtsp::VideoCodec;
+#[cfg(windows)]
 use std::ffi::c_void;
+#[cfg(windows)]
 use std::slice;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::sync::OnceLock;
+#[cfg(windows)]
 use windows::core::{Interface, GUID, HRESULT, PCSTR, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+#[cfg(windows)]
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MFMediaType_Video,
     MFSTARTUP_LITE, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES,
@@ -15,20 +23,31 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO,
 };
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+#[cfg(not(windows))]
+pub use crate::decoder_linux::H264MfDecoder;
 
 // Microsoft native H.264 Decoder MFT (msmpeg2vdec.dll, built into Windows 7 SP1 32/64-bit+)
 // Supports Baseline, Main, and High Profile (including 1080p) natively without FFmpeg.
+#[cfg(windows)]
 const CLSID_MS_H264_DECODER_MFT: GUID = GUID::from_u128(0x62CE7E72_4C71_4D20_B15D_452831A87D9D);
 
+#[cfg(windows)]
 type FnMFStartup = unsafe extern "system" fn(version: u32, dw_flags: u32) -> HRESULT;
+#[cfg(windows)]
 type FnMFCreateMediaType = unsafe extern "system" fn(pp_type: *mut *mut c_void) -> HRESULT;
+#[cfg(windows)]
 type FnMFCreateMemoryBuffer =
     unsafe extern "system" fn(cb_max_length: u32, pp_buffer: *mut *mut c_void) -> HRESULT;
+#[cfg(windows)]
 type FnMFCreateSample = unsafe extern "system" fn(pp_sample: *mut *mut c_void) -> HRESULT;
+#[cfg(windows)]
 type FnMFTEnumEx = unsafe extern "system" fn(
     guid_category: GUID,
     flags: u32,
@@ -38,6 +57,7 @@ type FnMFTEnumEx = unsafe extern "system" fn(
     pnum_mft_activate: *mut u32,
 ) -> HRESULT;
 
+#[cfg(windows)]
 struct MfPlatApi {
     mf_startup: FnMFStartup,
     mf_create_media_type: FnMFCreateMediaType,
@@ -46,8 +66,10 @@ struct MfPlatApi {
     mft_enum_ex: Option<FnMFTEnumEx>,
 }
 
+#[cfg(windows)]
 static MFPLAT_API: OnceLock<Result<MfPlatApi, String>> = OnceLock::new();
 
+#[cfg(windows)]
 fn load_mfplat() -> Result<&'static MfPlatApi, String> {
     let res = MFPLAT_API.get_or_init(|| unsafe {
         let dll_name: Vec<u16> = "mfplat.dll\0".encode_utf16().collect();
@@ -82,6 +104,7 @@ fn load_mfplat() -> Result<&'static MfPlatApi, String> {
     res.as_ref().map_err(Clone::clone)
 }
 
+#[cfg(windows)]
 unsafe fn dyn_create_media_type(api: &MfPlatApi) -> Result<IMFMediaType, String> {
     let mut raw: *mut c_void = std::ptr::null_mut();
     let hr = (api.mf_create_media_type)(&mut raw);
@@ -91,6 +114,7 @@ unsafe fn dyn_create_media_type(api: &MfPlatApi) -> Result<IMFMediaType, String>
     Ok(IMFMediaType::from_raw(raw))
 }
 
+#[cfg(windows)]
 unsafe fn dyn_create_memory_buffer(api: &MfPlatApi, max_len: u32) -> Result<IMFMediaBuffer, String> {
     let mut raw: *mut c_void = std::ptr::null_mut();
     let hr = (api.mf_create_memory_buffer)(max_len, &mut raw);
@@ -100,6 +124,7 @@ unsafe fn dyn_create_memory_buffer(api: &MfPlatApi, max_len: u32) -> Result<IMFM
     Ok(IMFMediaBuffer::from_raw(raw))
 }
 
+#[cfg(windows)]
 unsafe fn dyn_create_sample(api: &MfPlatApi) -> Result<IMFSample, String> {
     let mut raw: *mut c_void = std::ptr::null_mut();
     let hr = (api.mf_create_sample)(&mut raw);
@@ -109,6 +134,7 @@ unsafe fn dyn_create_sample(api: &MfPlatApi) -> Result<IMFSample, String> {
     Ok(IMFSample::from_raw(raw))
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct RawIUnknownVtbl {
     query_interface: usize,
@@ -116,6 +142,7 @@ struct RawIUnknownVtbl {
     release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
+#[cfg(windows)]
 unsafe fn com_ref_count<I: Interface>(iface: &I) -> u32 {
     let raw = iface.as_raw();
     if raw.is_null() {
@@ -126,9 +153,9 @@ unsafe fn com_ref_count<I: Interface>(iface: &I) -> u32 {
     ((*vtbl).release)(raw)
 }
 
-type BgraPool = Arc<Mutex<Vec<Vec<u8>>>>;
+pub(crate) type BgraPool = Arc<Mutex<Vec<Vec<u8>>>>;
 
-fn acquire_pooled_bgra(pool: Option<&BgraPool>, needed: usize) -> Vec<u8> {
+pub(crate) fn acquire_pooled_bgra(pool: Option<&BgraPool>, needed: usize) -> Vec<u8> {
     if let Some(p) = pool {
         if let Ok(mut list) = p.try_lock() {
             if let Some(idx) = list.iter().position(|b| b.capacity() >= needed) {
@@ -165,7 +192,7 @@ impl DecodedFrame {
         }
     }
 
-    fn with_pool(width: u32, height: u32, bgra: Vec<u8>, pool: Option<BgraPool>) -> Self {
+    pub(crate) fn with_pool(width: u32, height: u32, bgra: Vec<u8>, pool: Option<BgraPool>) -> Self {
         Self {
             width,
             height,
@@ -190,6 +217,7 @@ impl Drop for DecodedFrame {
     }
 }
 
+#[cfg(windows)]
 pub struct H264MfDecoder {
     api: &'static MfPlatApi,
     codec: VideoCodec,
@@ -211,6 +239,7 @@ pub struct H264MfDecoder {
     bgra_pool: BgraPool,
 }
 
+#[cfg(windows)]
 impl Drop for H264MfDecoder {
     fn drop(&mut self) {
         if let Some(ref act) = self.activate {
@@ -221,6 +250,7 @@ impl Drop for H264MfDecoder {
     }
 }
 
+#[cfg(windows)]
 unsafe fn activate_hevc_mft(
     api: &MfPlatApi,
     low_latency: bool,
@@ -311,6 +341,7 @@ unsafe fn activate_hevc_mft(
     )
 }
 
+#[cfg(windows)]
 impl H264MfDecoder {
     pub fn new() -> Result<Self, String> {
         Self::new_for_codec(VideoCodec::H264)
@@ -767,7 +798,7 @@ impl H264MfDecoder {
 }
 
 #[inline(always)]
-fn yuv_to_bgra_pixel(dst: &mut [u8], y_val: i32, r_uv: i32, g_uv: i32, b_uv: i32) {
+pub(crate) fn yuv_to_bgra_pixel(dst: &mut [u8], y_val: i32, r_uv: i32, g_uv: i32, b_uv: i32) {
     let c = (y_val - 16).max(0) * 298;
     dst[0] = ((c + b_uv) >> 8).clamp(0, 255) as u8;
     dst[1] = ((c + g_uv) >> 8).clamp(0, 255) as u8;
@@ -775,6 +806,7 @@ fn yuv_to_bgra_pixel(dst: &mut [u8], y_val: i32, r_uv: i32, g_uv: i32, b_uv: i32
     dst[3] = 255;
 }
 
+#[cfg(any(windows, test))]
 #[allow(clippy::too_many_arguments)]
 fn nv12_to_bgra_scaled(
     data: &[u8],
@@ -1067,6 +1099,7 @@ mod tests {
         assert_eq!(pool.lock().unwrap().len(), 2);
     }
 
+    #[cfg(windows)]
     #[test]
     fn test_com_ref_count_on_mf_sample() {
         if let Ok(api) = load_mfplat() {

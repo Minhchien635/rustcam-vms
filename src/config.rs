@@ -39,6 +39,7 @@ pub fn tile_size_for_grid(width: i32, height: i32, rows: usize, cols: usize) -> 
     (tw, th)
 }
 
+#[cfg(windows)]
 #[repr(C)]
 struct MemoryStatusEx {
     dw_length: u32,
@@ -97,7 +98,37 @@ impl SystemResources {
                     (2048, 1024, 50)
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            {
+                let mut total_kb: u64 = 0;
+                let mut avail_kb: u64 = 0;
+                if let Ok(meminfo) = fs::read_to_string("/proc/meminfo") {
+                    for line in meminfo.lines() {
+                        if let Some(rest) = line.strip_prefix("MemTotal:") {
+                            total_kb = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .unwrap_or(0);
+                        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                            avail_kb = rest
+                                .split_whitespace()
+                                .next()
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .unwrap_or(0);
+                        }
+                    }
+                }
+                if total_kb > 0 {
+                    let total_mb = total_kb / 1024;
+                    let avail_mb = avail_kb / 1024;
+                    let load_pct = (((total_kb.saturating_sub(avail_kb)) * 100) / total_kb) as u32;
+                    (total_mb, avail_mb, load_pct.min(100))
+                } else {
+                    (2048, 1024, 50)
+                }
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 (2048, 1024, 50)
             }
@@ -494,6 +525,29 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn config_path() -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(dir) = exe.parent() {
+                    let exe_cfg = dir.join(CONFIG_FILE_NAME);
+                    if exe_cfg.exists() {
+                        return exe_cfg;
+                    }
+                }
+            }
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+                let p = PathBuf::from(xdg);
+                if !p.as_os_str().is_empty() {
+                    return p.join("rustcam-vms").join(CONFIG_FILE_NAME);
+                }
+            }
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home)
+                    .join(".config")
+                    .join("rustcam-vms")
+                    .join(CONFIG_FILE_NAME);
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 let p = dir.join(CONFIG_FILE_NAME);
@@ -844,11 +898,14 @@ mod tests {
         assert_eq!(reloaded.devices[1].password, "");
 
         // Verify legacy dpapi: entry is decrypted cleanly and flagged for auto-upgrade to enc1:
-        reloaded.devices[0].password =
-            crate::crypto::encrypt_dpapi("legacy_secret").expect("encrypt_dpapi");
-        let needs_upgrade = reloaded.decrypt_passwords_in_place();
-        assert!(needs_upgrade, "Expected dpapi entry to trigger auto-upgrade resave");
-        assert_eq!(reloaded.devices[0].password, "legacy_secret");
+        #[cfg(windows)]
+        {
+            reloaded.devices[0].password =
+                crate::crypto::encrypt_dpapi("legacy_secret").expect("encrypt_dpapi");
+            let needs_upgrade = reloaded.decrypt_passwords_in_place();
+            assert!(needs_upgrade, "Expected dpapi entry to trigger auto-upgrade resave");
+            assert_eq!(reloaded.devices[0].password, "legacy_secret");
+        }
         let _ = fs::remove_file(&tmp_path);
     }
 

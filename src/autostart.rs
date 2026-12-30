@@ -255,10 +255,61 @@ pub fn set_run_value_in_subkey(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn linux_autostart_desktop_path() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = std::path::PathBuf::from(xdg);
+        if !p.as_os_str().is_empty() {
+            return Some(p.join("autostart").join("rustcam-vms.desktop"));
+        }
+    }
+    std::env::var_os("HOME").map(|h| {
+        std::path::PathBuf::from(h)
+            .join(".config")
+            .join("autostart")
+            .join("rustcam-vms.desktop")
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_autostart_registered() -> bool {
+    linux_autostart_desktop_path()
+        .map(|p| p.exists())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
+    let Some(desktop_path) = linux_autostart_desktop_path() else {
+        return Err("Không xác định được thư mục ~/.config/autostart.".to_string());
+    };
+    if enabled {
+        if let Some(parent) = desktop_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Không tạo được thư mục autostart: {e}"))?;
+        }
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Không xác định được đường dẫn chương trình: {e}"))?;
+        let exe_str = exe.to_string_lossy();
+        let content = format!(
+            "[Desktop Entry]\nType=Application\nName=RustCam VMS\nComment=Xem & Quan Li Camera\nExec=\"{exe_str}\" {AUTOSTART_ARG}\nIcon=rustcam-vms\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+        );
+        std::fs::write(&desktop_path, content)
+            .map_err(|e| format!("Không ghi được file autostart .desktop: {e}"))
+    } else if desktop_path.exists() {
+        std::fs::remove_file(&desktop_path)
+            .map_err(|e| format!("Không xóa được file autostart .desktop: {e}"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn is_autostart_registered() -> bool {
     query_run_value_in_subkey(RUN_SUBKEY, RUN_VALUE_NAME).is_some()
 }
 
+#[cfg(not(target_os = "linux"))]
 pub fn set_autostart_enabled(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe = std::env::current_exe()

@@ -3,6 +3,8 @@ pub mod config;
 pub mod crypto;
 pub mod dahua;
 pub mod decoder;
+#[cfg(not(windows))]
+pub mod decoder_linux;
 pub mod http_keepalive;
 pub mod isapi;
 pub mod nvr;

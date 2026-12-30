@@ -5,12 +5,18 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(windows)]
 use std::os::windows::io::AsRawSocket;
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 extern "system" {
     fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+}
+#[cfg(unix)]
+extern "C" {
+    fn setsockopt(fd: i32, level: i32, optname: i32, optval: *const u8, optlen: u32) -> i32;
 }
 
 const USER_AGENT: &str = "RustCamVMS/1.0";
@@ -392,6 +398,17 @@ impl RtspClient {
                 0x1002,
                 &rcv_buf as *const i32 as *const u8,
                 std::mem::size_of::<i32>() as i32,
+            );
+        }
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let rcv_buf: i32 = 1_048_576;
+            let _ = setsockopt(
+                stream.as_raw_fd(),
+                1, // SOL_SOCKET
+                8, // SO_RCVBUF
+                &rcv_buf as *const i32 as *const u8,
+                std::mem::size_of::<i32>() as u32,
             );
         }
 
